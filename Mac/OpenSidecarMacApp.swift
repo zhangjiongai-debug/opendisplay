@@ -255,7 +255,8 @@ final class SenderController: ObservableObject {
     //    reshuffle — the earlier no-switching policy existed because
     //    migration used to mean destroying and recreating the session.
     //  - WiFi devices the user connected before (wifiRemembered) reconnect
-    //    in a short window at LAUNCH only — never mid-session.
+    //    in a short window at LAUNCH. Mid-session, only a WiFi session that
+    //    ended without the user asking (wifiResume) comes back on its own.
     // `-autostart NO` disables all auto-connecting, including migrations.
     private var usbDisabled = Set(UserDefaults.standard.stringArray(forKey: "usbDisabled") ?? []) {
         didSet { UserDefaults.standard.set(Array(usbDisabled), forKey: "usbDisabled") }
@@ -278,7 +279,8 @@ final class SenderController: ObservableObject {
     // wait out this window so a cabled device is dialed over USB first. The
     // deadline closes the window for good: a remembered WiFi device that
     // appears later was brought near the Mac mid-session, which is a user
-    // action to confirm, not auto-grab.
+    // action to confirm, not auto-grab — unless it is resuming a session
+    // that dropped on its own (wifiResume).
     private var wifiAutoConnectArmed = false
     private let wifiAutoConnectDeadline = Date().addingTimeInterval(12)
     // Services whose Bonjour record is currently seen over the direct
@@ -302,6 +304,14 @@ final class SenderController: ObservableObject {
     // Every service seen on the cable this run: a Disconnect counts as a
     // cable opt-out even while the record is briefly gone (receiver asleep).
     private var everOnCable: Set<String> = []
+    // WiFi sessions that ended without the user asking: the receiver locked
+    // or was suspended, or the network dropped. Its service reappearing (the
+    // app re-registers it when it returns to the foreground) is that same
+    // session coming back, not a new device brought near the Mac, so it
+    // reconnects after the launch window too. Cleared by any new session for
+    // the device, a Disconnect, or the receiver app quitting. In memory, like
+    // cableOptOut.
+    private var wifiResume: Set<String> = []
 
     init() {
         startBrowsing()
@@ -473,10 +483,12 @@ final class SenderController: ObservableObject {
                 connect(to: .usb(udid: device.udid))
             }
         }
-        guard wifiAutoConnectArmed, Date() < wifiAutoConnectDeadline else { return }
+        guard wifiAutoConnectArmed else { return }
+        let inLaunchWindow = Date() < wifiAutoConnectDeadline
         for result in discovered {
             let target = ConnectionTarget.wifi(result)
-            if wifiRemembered.contains(target.sessionID),
+            if inLaunchWindow || wifiResume.contains(target.sessionID),
+               wifiRemembered.contains(target.sessionID),
                activeSession(coveringWiFi: result) == nil,
                !cabled(result) {
                 connect(to: target)
@@ -718,6 +730,7 @@ final class SenderController: ObservableObject {
             if userInitiated, let udid { receiverClosedOnCable.remove(udid) }
         case .wifi(let result):
             wifiRemembered.insert(id)
+            wifiResume.remove(id)
             if userInitiated, let name = serviceName(of: result) { cableOptOut.remove(name) }
         }
 
@@ -777,9 +790,16 @@ final class SenderController: ObservableObject {
         sender.onDisconnected = { [weak self, weak session] in
             // Device unplugged / left the network and stayed gone: end this
             // session fully (virtual display + capture + indicator). No
-            // transport fallback — reconnecting is the user's call.
+            // transport fallback. A WiFi session reconnects once its service
+            // reappears; pulling a Mac receiver's direct cable is how people
+            // disconnect (see alreadyServedOnCable), so that one doesn't.
             guard let self, let session else { return }
             Log.info("device disconnected — session \(session.id) stopped")
+            if case .wifi = session.target, !session.onUSB,
+               !(session.wired && session.deviceKind == "Mac") {
+                Log.info("session \(session.id) reconnects when its service reappears")
+                self.wifiResume.insert(session.id)
+            }
             self.end(session)
         }
         sender.onPeerSleeping = { [weak self, weak session] in
@@ -823,6 +843,7 @@ final class SenderController: ObservableObject {
             if session.onUSB, let udid = session.usbUDID, AOA.serial(fromUDID: udid) != nil {
                 self.receiverClosedOnCable.insert(udid)
             }
+            self.wifiResume.remove(session.id)
             self.end(session)
         }
         sessions.append(session)
@@ -849,6 +870,7 @@ final class SenderController: ObservableObject {
         case .usb: usbDisabled.insert(session.id)
         case .wifi:
             wifiRemembered.remove(session.id)
+            wifiResume.remove(session.id)
             if let name = session.wifiServiceName, everOnCable.contains(name) {
                 cableOptOut.insert(name)
             }
@@ -856,7 +878,10 @@ final class SenderController: ObservableObject {
         // A migrated session is also reachable the other way — opt that side
         // out too, or auto-connect resurrects the device moments later.
         if session.onUSB, let udid = session.usbUDID { usbDisabled.insert("usb:\(udid)") }
-        if let name = session.wifiServiceName { wifiRemembered.remove("wifi:\(name)") }
+        if let name = session.wifiServiceName {
+            wifiRemembered.remove("wifi:\(name)")
+            wifiResume.remove("wifi:\(name)")
+        }
         end(session)
     }
 
