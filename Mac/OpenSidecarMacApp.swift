@@ -17,7 +17,7 @@ enum AppPresentation: String, CaseIterable {
     }
 }
 
-@main
+// Entry point lives in main.swift (fork: daemon mode branches off first).
 struct OpenSidecarMacApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var controller = SenderController.shared
@@ -56,6 +56,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if presentation != .menuBar {
             MainWindow.show()
         }
+        // Fork: clamshell keep-awake (replaces running DisplayKeep separately).
+        ClamshellKeepAwake.shared.start()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        ClamshellKeepAwake.shared.stopForQuit()
     }
 
     // Background/Dock modes: opening the app again (Spotlight, Finder, Dock
@@ -1050,6 +1056,7 @@ final class PermissionMonitor: ObservableObject {
 struct ContentView: View {
     @ObservedObject var controller: SenderController
     @StateObject private var permissions = PermissionMonitor()
+    @ObservedObject private var keepAwake = ClamshellKeepAwake.shared
     // Optional so the view still compiles/previews without an updater (e.g.
     // if Sparkle ever fails to start); the button just disables itself then.
     let updater: SPUStandardUpdaterController?
@@ -1157,6 +1164,27 @@ struct ContentView: View {
                     .controlSize(.small)
                 }
                 .help("Opens System Settings → Displays, where you can position the extended displays relative to your Mac screen (Arrange…). Each device shows up as its own display, named after the device.")
+
+                Section("合盖保持唤醒") {
+                    Toggle("接电源时合盖不睡眠", isOn: Binding(
+                        get: { keepAwake.isDesired },
+                        set: { keepAwake.setDesired($0) }))
+                    Text(keepAwake.statusText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if keepAwake.isDesired && !keepAwake.serviceUsable {
+                        Button("授权后台服务…") {
+                            DispatchQueue.main.async { keepAwake.requestAuthorization() }
+                        }
+                        .controlSize(.small)
+                    }
+                    if keepAwake.serviceInstalled {
+                        Button("卸载后台服务…") {
+                            DispatchQueue.main.async { keepAwake.uninstallService() }
+                        }
+                        .controlSize(.small)
+                    }
+                }
 
                 Section("Permissions") {
                     permissionRow(
