@@ -406,7 +406,24 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     private let refineBoost = 4.0
     private let refineIdleMs = 150
     #endif
-    private var refineFrames: Int { idleRefineFrames > 0 ? idleRefineFrames : 2 }
+    // Resume burst: after a reconnect or a phone keyframe request, the first
+    // IDR of a rate-controlled stream is soft (measured 25 dB on busy content)
+    // and a static screen sends nothing more to refine it. Raise the bitrate
+    // BEFORE that IDR, then re-encode the cached frame for a few frames: the
+    // picture converges to its plateau (37 dB) in about 8 frames, ~150 ms,
+    // where the base bitrate would need seconds. Measured with the encoder's
+    // low-latency rate control at 2732x2048 HEVC.
+    private static let resumeRefineFrames = 10
+    private static let resumeRefineMinBitrate = 200_000_000
+    private static let resumeRefineDelayMs = 5
+    private var refineFrames: Int { idleRefineFrames > 0 ? idleRefineFrames : Self.resumeRefineFrames }
+    private var refineBitrate: Int {
+        let boosted = Int(Double(baseBitrate) * refineBoost)
+        return idleRefineFrames > 0 ? boosted : max(boosted, Self.resumeRefineMinBitrate)
+    }
+    private var refineBoostActive = false
+    private var refineBoostEpoch = 0
+    private var lastResumeBurstAt = Date.distantPast
     private var refineTimer: DispatchSourceTimer?
     private var refineRemaining = 0
     /// Bitrate the encoder was configured with; refinement restores it.
@@ -1813,6 +1830,14 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             sendStreamConfiguration(selected, on: conn)
         }
         connectionReady = true
+        // A reconnect on a static screen has no capture frame to hang the IDR
+        // on; send it right after the stream announcement instead of
+        // waiting for the 2 s watchdog tick. A capture frame that arrives
+        // first takes the IDR and this becomes a no-op.
+        queue.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            guard let self, self.connectionReady, self.needsKeyframe else { return }
+            self.replayKeyframeNow()
+        }
         // Keep cached pixels: ScreenCaptureKit stays quiet on a static
         // display, and the watchdog needs them to force the reconnect IDR.
         cancelDropReplayTimer()
@@ -2738,6 +2763,10 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             // periodic keyframes are off) — force an IDR on the next frame.
             Log.info("phone requested keyframe")
             needsKeyframe = true
+            // The receiver just came back (or lost sync): don't wait for the
+            // next capture frame or the 2 s watchdog tick — a static screen
+            // may never produce one.
+            replayKeyframeNow()
         case WireMessage.sleeping:
             // The device locked and is about to close on us. Hand the
             // session to the controller right away: it tears the virtual
@@ -2826,6 +2855,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         encoderReference.replace(with: created)
         baseBitrate = bitrate
+        refineBoostActive = false   // a new session starts at the base rate
         Log.info(Self.encoderReadyLine(configuration, bitrate: baseBitrate, quality: quality,
                                        rateControl: created.rateControl))
         return created
@@ -2946,12 +2976,16 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
 
     /// Restart the settle countdown (must be called on `queue`). A changed
     /// frame also ends any refinement in progress and restores the base rate
-    /// before that frame is encoded.
-    private func scheduleSettleRefinement() {
-        cancelSettleRefinement()
+    /// before that frame is encoded. `keepBoost` is for the burst that follows
+    /// a boosted IDR: the raised rate must survive the restart.
+    private func scheduleSettleRefinement(delayMs: Int? = nil, keepBoost: Bool = false) {
+        refineTimer?.cancel()
+        refineTimer = nil
+        refineRemaining = 0
+        if !keepBoost { restoreEncoderBitrate() }
         let timer = DispatchSource.makeTimerSource(queue: queue)
         let interval = max(1, Int(ceil(1_000 / Double(activeStreamConfigurationSnapshot?.framesPerSecond ?? 60))))
-        timer.schedule(deadline: .now() + .milliseconds(refineIdleMs),
+        timer.schedule(deadline: .now() + .milliseconds(delayMs ?? refineIdleMs),
                        repeating: .milliseconds(interval))
         refineRemaining = refineFrames
         timer.setEventHandler { [weak self] in self?.refineStep() }
@@ -2960,11 +2994,10 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func cancelSettleRefinement() {
-        guard let timer = refineTimer else { return }
-        timer.cancel()
+        refineTimer?.cancel()
         refineTimer = nil
-        if refineRemaining < refineFrames { setEncoderBitrate(baseBitrate) }
         refineRemaining = 0
+        restoreEncoderBitrate()
     }
 
     private func refineStep() {
@@ -2975,13 +3008,46 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         // Wait out backpressure; the timer ticks again one frame later.
         if isPipelineBackedUp() { return }
         if refineRemaining == refineFrames {
-            setEncoderBitrate(Int(Double(baseBitrate) * refineBoost))
-            Log.info("settle refinement: \(refineFrames) frames at \(refineBoost)x")
+            boostEncoderForRefinement()
+            Log.info("settle refinement: \(refineFrames) frames at \(refineBitrate / 1_000_000)Mbps")
         }
         refineRemaining -= 1
         encode(pixelBuffer, pts: CMClockGetTime(CMClockGetHostTimeClock()),
                generation: captureGenerationNow)
         if refineRemaining <= 0 { cancelSettleRefinement() }
+    }
+
+    /// Raise the encoder's rate for the resume burst. Idempotent. A watchdog
+    /// puts the base rate back if the burst never gets going (e.g. the IDR
+    /// keeps being refused), so a raised rate can't stick.
+    private func boostEncoderForRefinement() {
+        guard !refineBoostActive else { return }
+        refineBoostActive = true
+        refineBoostEpoch += 1
+        let epoch = refineBoostEpoch
+        setEncoderBitrate(refineBitrate)
+        queue.asyncAfter(deadline: .now() + 3) { [weak self] in
+            guard let self, epoch == self.refineBoostEpoch, self.refineTimer == nil else { return }
+            self.restoreEncoderBitrate()
+        }
+    }
+
+    private func restoreEncoderBitrate() {
+        guard refineBoostActive else { return }
+        refineBoostActive = false
+        setEncoderBitrate(baseBitrate)
+    }
+
+    /// On `queue`. Send the pending IDR now from the cached frame instead of
+    /// waiting for a capture frame (none comes on a static screen) or for the
+    /// watchdog's 2 s tick.
+    private func replayKeyframeNow() {
+        guard !stopped, connectionReady, needsKeyframe, let pixelBuffer = lastPixelBuffer else { return }
+        // A receiver that keeps asking (decoder errors) must not turn every
+        // request into a 200 Mbps burst.
+        if everConnected, Date().timeIntervalSince(lastResumeBurstAt) > 2 { refineAfterKeyframe = true }
+        encode(pixelBuffer, pts: CMClockGetTime(CMClockGetHostTimeClock()),
+               generation: captureGenerationNow)
     }
 
     private func setEncoderBitrate(_ bitrate: Int) {
@@ -3041,6 +3107,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         let deliveryGeneration = connectionGeneration
         let forceKeyframe = needsKeyframe
         if forceKeyframe { needsKeyframe = false }
+        if forceKeyframe, refineAfterKeyframe { boostEncoderForRefinement() }
         let submission = encoder.encode(pixelBuffer, pts: pts, forceKeyframe: forceKeyframe) { [weak self] result in
             // On `queue`, in the turn in which the encoder stops counting the
             // frame as in flight: it becomes a pending send without an
@@ -3062,7 +3129,8 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             // Covers both fresh capture and the static-screen watchdog replay.
             if forceKeyframe, self.connectionReady, self.refineAfterKeyframe {
                 self.refineAfterKeyframe = false
-                self.scheduleSettleRefinement()
+                self.lastResumeBurstAt = Date()
+                self.scheduleSettleRefinement(delayMs: Self.resumeRefineDelayMs, keepBoost: true)
             }
             self.noteFrameDelivered()
             let capturedAtMs = Int64(frame.submittedAt.timeIntervalSince1970 * 1000)
@@ -3330,6 +3398,9 @@ extension MacSender {
     }
 
     var refiningForTesting: Bool { refineTimer != nil }
+
+    func replayKeyframeNowForTesting() { replayKeyframeNow() }
+    var encoderBoostedForTesting: Bool { refineBoostActive }
 
     func scheduleReconnectForTesting() {
         scheduleReconnect()

@@ -106,7 +106,28 @@ final class MacSenderEncoderTests: XCTestCase {
         let deadline = Date().addingTimeInterval(3)
         while sender.onQueueForTesting({ sender.refiningForTesting }), Date() < deadline { usleep(1000) }
         XCTAssertFalse(sender.onQueueForTesting { sender.refiningForTesting })
-        XCTAssertEqual(logged.lines(withPrefix: "settle refinement: 2 frames at 4.0x").count, 1)
+        XCTAssertEqual(logged.lines(withPrefix: "settle refinement: 10 frames at 200Mbps").count, 1)
+    }
+
+    /// The receiver coming back on a static screen: no capture frame arrives,
+    /// so the IDR and the high-rate refinement must start from the cached
+    /// frame on the keyframe request, and the base rate must come back.
+    func testKeyframeRequestOnStaticScreenSendsBoostedBurstAndRestoresRate() throws {
+        _ = try sender.setupEncoderForTesting(configuration())
+        let frame = try buffer()
+        sender.onQueueForTesting { sender.simulateReadyForTesting(frame) }
+        sender.onQueueForTesting {
+            sender.simulateReadyForTesting(frame)
+            sender.replayKeyframeNowForTesting()
+            XCTAssertTrue(sender.encoderBoostedForTesting)
+        }
+        let deadline = Date().addingTimeInterval(3)
+        while Date() < deadline,
+              sender.onQueueForTesting({ sender.refiningForTesting || sender.encoderBoostedForTesting }) {
+            usleep(1000)
+        }
+        XCTAssertFalse(sender.onQueueForTesting { sender.encoderBoostedForTesting })
+        XCTAssertEqual(logged.lines(withPrefix: "settle refinement: 10 frames at 200Mbps").count, 1)
     }
 
     /// A frame in flight when the connection drops belongs to the old
