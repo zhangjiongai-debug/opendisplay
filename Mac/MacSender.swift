@@ -17,6 +17,7 @@ import ScreenCaptureKit
 import Network
 import CoreMedia
 import AppKit
+import IOKit.pwr_mgt
 
 enum CaptureMode: String {
     case mirror   // main display (Milestone 1)
@@ -68,6 +69,16 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     // not a delta — repeated bumps in one session must not accumulate into
     // an offset nothing ever validated.
     @MainActor var onDisplayIdentityBumped: ((UInt32) -> Void)?
+    // Fork (stay connected on AC): fired when a live connection is first
+    // lost and the redial grace starts, so the controller can move the
+    // session to the other transport right away (USB link down with the
+    // cable still attached -> WiFi).
+    @MainActor var onLinkLost: (() -> Void)?
+    // Fork: whether the display may be woken to bring capture back right
+    // after the receiver (re)connected. Read on queue.
+    var mayWakeDisplayForCapture: () -> Bool = { false }
+    private var lastHelloAt: Date?
+    private var lastDisplayWakeAt = Date.distantPast
 
     private var stream: SCStream?
     // Never reconfigured, only replaced: capture and the timers read it on
@@ -1625,6 +1636,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                 waitingForConsole = true
                 Log.info("capture down while the display sleeps or the screen is locked — waiting for the user before retrying")
             }
+            wakeDisplayIfJustReconnected()
             scheduleCaptureRecovery()
             return
         }
@@ -1684,6 +1696,35 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     /// capturable displays while the main display sleeps or the screen is
     /// locked (display sleep drops capture seconds before the lock engages),
     /// so attempts then are doomed and must not count against the budget.
+    /// Fork (stay connected on AC): after a (re)connect, SCK fails with
+    /// -3815 "no display to capture" while the display sleeps, and recovery
+    /// would wait for someone to touch the Mac; with the lid closed, nobody
+    /// will. The receiver just coming back is the user wanting the display,
+    /// so declare user activity to wake it (never when the screen is locked).
+    /// On queue.
+    private func wakeDisplayIfJustReconnected() {
+        let now = Date()
+        let info = CGSessionCopyCurrentDictionary() as? [String: Any]
+        let locked = (info?["CGSSessionScreenIsLocked"] as? Bool ?? false)
+            || !(info?[kCGSessionOnConsoleKey as String] as? Bool ?? true)
+        guard StayConnectedPolicy.shouldWakeDisplay(
+            allowed: mayWakeDisplayForCapture(),
+            connectionReady: connectionReady,
+            secondsSinceHello: lastHelloAt.map { now.timeIntervalSince($0) },
+            screenLocked: locked,
+            displayAsleep: CGDisplayIsAsleep(CGMainDisplayID()) != 0,
+            secondsSinceLastWake: now.timeIntervalSince(lastDisplayWakeAt)) else { return }
+        lastDisplayWakeAt = now
+        var assertion: IOPMAssertionID = 0
+        let result = IOPMAssertionDeclareUserActivity(
+            "OpenDisplay: receiver reconnected, waking the display to restart capture" as CFString,
+            kIOPMUserActiveLocal, &assertion)
+        Log.info("stay-connected: display asleep right after a reconnect — waking it to restart capture (ret=\(result))")
+        if result == kIOReturnSuccess {
+            queue.asyncAfter(deadline: .now() + 5) { IOPMAssertionRelease(assertion) }
+        }
+    }
+
     private var consoleCanCapture: Bool {
         consoleIsInteractive && CGDisplayIsAsleep(CGMainDisplayID()) == 0
     }
@@ -2201,6 +2242,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             } else {
                 disconnectedSince = Date()
                 Task { await status("Connection lost — retrying for \(Int(disconnectGraceSeconds))s…") }
+                Task { @MainActor in self.onLinkLost?() }
             }
         }
         connectionReady = false
@@ -2593,6 +2635,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             if let info = try? JSONDecoder().decode(PhoneInfo.self, from: payload) {
                 let previous = lastHello
                 lastHello = info
+                lastHelloAt = Date()
                 helloSeenOnConnection = true
                 // A fresh dial classifies before the hello names the device —
                 // now that it has, decide again (see the comment on the func).

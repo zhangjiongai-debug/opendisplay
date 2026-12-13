@@ -319,6 +319,31 @@ final class SenderController: ObservableObject {
     // cableOptOut.
     private var wifiResume: Set<String> = []
 
+    // Fork: stay connected while on AC power (see StayConnectedPolicy).
+    // Devices whose session ended without the user asking, keyed by install
+    // id (or name), redialed over whichever transport shows up first.
+    fileprivate struct ArmedDevice {
+        let key: String
+        var name: String
+        var deviceID: String?
+        var wifiServiceName: String?
+        var usbUDID: String?
+        var attempts = 0
+        var nextAttempt = Date()
+        var lastPath: StayConnectedPolicy.Path?
+        weak var inFlight: DeviceSession?
+        var inFlightSince = Date()
+        var usbSeen = false
+        var wifiSeen = false
+    }
+    fileprivate var armed: [String: ArmedDevice] = [:]
+    fileprivate var armedTimer: Timer?
+    // USB links that died with the cable still attached: no automatic
+    // upgrade back onto that cable until the hold expires or it is replugged.
+    fileprivate var usbHoldUntil: [String: Date] = [:]
+    fileprivate var usbHoldLength: [String: TimeInterval] = [:]
+    fileprivate var helloSessions = Set<ObjectIdentifier>()
+
     init() {
         startBrowsing()
         usbWatcher = UsbmuxDeviceWatcher { [weak self] devices in
@@ -484,11 +509,14 @@ final class SenderController: ObservableObject {
                 // usbDisabled gates auto-connecting a device, not the
                 // transport of a session the user deliberately has running —
                 // however it was started, the cable is better: take it.
+                // Fork: unless this cable's link just died under it.
+                guard !usbHeld(device.udid) else { continue }
                 upgradeToUSB(covering, device: device)
             } else if !usbDisabled.contains("usb:\(device.udid)"), connectsOnAttach(device) {
                 connect(to: .usb(udid: device.udid))
             }
         }
+        defer { serviceArmed(eventDriven: true) }
         guard wifiAutoConnectArmed else { return }
         let inLaunchWindow = Date() < wifiAutoConnectDeadline
         for result in discovered {
@@ -563,6 +591,10 @@ final class SenderController: ObservableObject {
         let detached = Set(usbDevices.map(\.udid)).subtracting(devices.map(\.udid))
         usbDevices = devices
         receiverClosedOnCable.subtract(detached)
+        for udid in detached {   // a replug gets a fresh chance
+            usbHoldUntil.removeValue(forKey: udid)
+            usbHoldLength.removeValue(forKey: udid)
+        }
         failover(detachedUDIDs: detached)
         autoConnect()
     }
@@ -776,6 +808,8 @@ final class SenderController: ObservableObject {
             session.deviceID = info.id
             session.deviceKind = info.device
             session.helloArrived(info)
+            self.helloSessions.insert(ObjectIdentifier(session))
+            self.disarmStayConnected(matching: session, why: "connected")
             let power = (info.power ?? []).compactMap(PowerAction.init(rawValue:))
             if power != session.powerActions {
                 Log.info("session \(session.id) power actions: "
@@ -801,7 +835,9 @@ final class SenderController: ObservableObject {
             // disconnect (see alreadyServedOnCable), so that one doesn't.
             guard let self, let session else { return }
             Log.info("device disconnected — session \(session.id) stopped")
-            if case .wifi = session.target, !session.onUSB,
+            if self.armStayConnected(session, reason: .linkGone) {
+                // On AC: retried over USB or WiFi, whichever comes first.
+            } else if case .wifi = session.target, !session.onUSB,
                !(session.wired && session.deviceKind == "Mac") {
                 Log.info("session \(session.id) reconnects when its service reappears")
                 self.wifiResume.insert(session.id)
@@ -850,8 +886,14 @@ final class SenderController: ObservableObject {
                 self.receiverClosedOnCable.insert(udid)
             }
             self.wifiResume.remove(session.id)
+            self.armStayConnected(session, reason: .receiverClosed)
             self.end(session)
         }
+        sender.onLinkLost = { [weak self, weak session] in
+            guard let self, let session else { return }
+            self.linkLost(session)
+        }
+        sender.mayWakeDisplayForCapture = { ACPower.isOnAC() }
         sessions.append(session)
         Task {
             do {
@@ -866,12 +908,14 @@ final class SenderController: ObservableObject {
                 // live-looking session would swallow every future connect.
                 session.failed = true
                 sender.stop()
+                self.armStayConnected(session, reason: .startFailed)
             }
         }
     }
 
     /// User-initiated disconnect: also opt the device out of auto-connect.
     func disconnect(_ session: DeviceSession) {
+        disarmStayConnected(matching: session, why: "disconnected by the user")
         switch session.target {
         case .usb: usbDisabled.insert(session.id)
         case .wifi:
@@ -905,6 +949,7 @@ final class SenderController: ObservableObject {
     }
 
     private func end(_ session: DeviceSession) {
+        helloSessions.remove(ObjectIdentifier(session))
         session.sender.stop()
         sessions.removeAll { $0.id == session.id }
     }
@@ -1393,3 +1438,205 @@ struct DisplaySizePicker: View {
     }
 }
 
+
+
+// MARK: - Fork: stay connected while on AC power
+
+extension SenderController {
+    private func armKey(_ s: DeviceSession) -> String {
+        s.deviceID.map { "id:\($0)" } ?? "name:\(s.wifiServiceName ?? s.name)"
+    }
+
+    private func isAccessory(_ s: DeviceSession) -> Bool {
+        if let udid = s.usbUDID, AOA.serial(fromUDID: udid) != nil { return true }
+        if case .usb(let udid?) = s.target, AOA.serial(fromUDID: udid) != nil { return true }
+        return false
+    }
+
+    /// Arms reconnect for a session that ended without the user asking.
+    /// Returns false when the policy does not apply (battery, autostart off,
+    /// a wired Mac receiver, ...) and the upstream rules decide instead.
+    @discardableResult
+    fileprivate func armStayConnected(_ session: DeviceSession,
+                                      reason: StayConnectedPolicy.EndReason) -> Bool {
+        guard StayConnectedPolicy.shouldArm(
+            reason: reason, onAC: ACPower.isOnAC(), autoConnectEnabled: autoConnectEnabled,
+            accessoryDevice: isAccessory(session),
+            wiredMacReceiver: session.wired && session.deviceKind == "Mac") else { return false }
+        let key = armKey(session)
+        var entry = armed[key] ?? ArmedDevice(key: key, name: session.name)
+        entry.deviceID = session.deviceID ?? entry.deviceID
+        entry.wifiServiceName = session.wifiServiceName ?? entry.wifiServiceName
+        if case .usb(let udid?) = session.target { entry.usbUDID = udid }
+        entry.usbUDID = session.usbUDID ?? entry.usbUDID
+        entry.inFlight = nil
+        entry.nextAttempt = Date().addingTimeInterval(
+            StayConnectedPolicy.retryDelay(afterAttempts: entry.attempts))
+        armed[key] = entry
+        Log.info("stay-connected: \(session.id) ended (\(reason)) on AC — will reconnect over USB or WiFi, whichever comes first")
+        startArmedTimer()
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated { self?.serviceArmed(eventDriven: true) }
+        }
+        return true
+    }
+
+    fileprivate func disarmStayConnected(matching session: DeviceSession, why: String) {
+        let keys = armed.values.filter { matches($0, session) }.map(\.key)
+        guard !keys.isEmpty else { return }
+        keys.forEach { armed.removeValue(forKey: $0) }
+        Log.info("stay-connected: \(session.id) \(why) — reconnect disarmed")
+        if armed.isEmpty { stopArmedTimer() }
+    }
+
+    private func matches(_ a: ArmedDevice, _ s: DeviceSession) -> Bool {
+        if let id = a.deviceID, let sid = s.deviceID { return id == sid }
+        if let n = a.wifiServiceName, n == s.wifiServiceName || n == s.name { return true }
+        if let u = a.usbUDID {
+            if u == s.usbUDID { return true }
+            if case .usb(let su?) = s.target, su == u { return true }
+        }
+        return a.name == s.name
+    }
+
+    private func usbDevice(for a: ArmedDevice) -> UsbmuxDevice? {
+        usbDevices.first { d in
+            guard !receiverClosedOnCable.contains(d.udid) else { return false }
+            if d.udid == a.usbUDID { return true }
+            if let id = a.deviceID, installIDByUDID[d.udid] == id { return true }
+            guard let name = d.name else { return false }
+            return name == a.wifiServiceName || name == a.name
+        }
+    }
+
+    private func wifiResult(for a: ArmedDevice) -> NWBrowser.Result? {
+        discovered.first { r in
+            if case .bonjour(let txt) = r.metadata, let id = txt["id"], let did = a.deviceID {
+                return id == did
+            }
+            guard case .service(let name, _, _, _) = r.endpoint else { return false }
+            return name == a.wifiServiceName || name == a.name
+        }
+    }
+
+    fileprivate func usbHeld(_ udid: String) -> Bool {
+        (usbHoldUntil[udid] ?? .distantPast) > Date()
+    }
+
+    private func startArmedTimer() {
+        guard armedTimer == nil else { return }
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.serviceArmed() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        armedTimer = timer
+    }
+
+    private func stopArmedTimer() {
+        armedTimer?.invalidate()
+        armedTimer = nil
+    }
+
+    /// One pass over the armed devices: from the 1 s timer (backoff gated) and
+    /// from discovery / cable events (a transport that just appeared is tried
+    /// at once).
+    fileprivate func serviceArmed(eventDriven: Bool = false) {
+        guard !armed.isEmpty else { stopArmedTimer(); return }
+        guard ACPower.isOnAC(), autoConnectEnabled else {
+            // Battery: hand WiFi devices to the upstream resume rule, drop the rest.
+            for a in armed.values {
+                if let name = a.wifiServiceName { wifiResume.insert("wifi:\(name)") }
+            }
+            Log.info("stay-connected: on battery — back to the normal reconnect rules")
+            armed.removeAll()
+            stopArmedTimer()
+            return
+        }
+        let now = Date()
+        for key in Array(armed.keys) {
+            guard var a = armed[key] else { continue }
+            let device = usbDevice(for: a)
+            let held = device.map { usbHeld($0.udid) } ?? false
+            let wifi = wifiResult(for: a)
+            let usbOK = device != nil && !held
+            let newlyAvailable = (usbOK && !a.usbSeen) || (wifi != nil && !a.wifiSeen)
+            a.usbSeen = usbOK
+            a.wifiSeen = wifi != nil
+
+            // A replacement session for this device is dialing (or streaming).
+            let tracked = a.inFlight.flatMap { s in sessions.contains { $0 === s } ? s : nil }
+            if let live = tracked ?? sessions.first(where: { !$0.failed && matches(a, $0) }), !live.failed {
+                if helloSessions.contains(ObjectIdentifier(live)) {
+                    armed.removeValue(forKey: key)
+                    continue
+                }
+                let otherAvailable = live.onUSB ? wifi != nil : usbOK
+                if a.inFlight !== live { a.inFlight = live; a.inFlightSince = now }
+                guard StayConnectedPolicy.shouldAbandonInFlight(
+                    connected: false, inFlightFor: now.timeIntervalSince(a.inFlightSince),
+                    otherPathAvailable: otherAvailable) else {
+                    armed[key] = a
+                    continue
+                }
+                Log.info("stay-connected: \(live.id) not answering over \(live.onUSB ? "USB" : "WiFi") — trying the other transport")
+                a.lastPath = live.onUSB ? .usb : .wifi
+                a.inFlight = nil
+                end(live)
+                a.nextAttempt = now
+            }
+
+            guard now >= a.nextAttempt || (eventDriven && newlyAvailable),
+                  let path = StayConnectedPolicy.pathToTry(
+                      usbAvailable: device != nil, usbHeld: held,
+                      wifiAvailable: wifi != nil, lastTried: a.lastPath) else {
+                armed[key] = a
+                continue
+            }
+            a.attempts += 1
+            a.lastPath = path
+            a.nextAttempt = now.addingTimeInterval(
+                StayConnectedPolicy.retryDelay(afterAttempts: a.attempts))
+            let target: ConnectionTarget = path == .usb ? .usb(udid: device!.udid) : .wifi(wifi!)
+            Log.info("stay-connected: attempt \(a.attempts) for \(a.name) over \(path == .usb ? "USB" : "WiFi")")
+            armed[key] = a
+            connect(to: target)
+            if let s = session(for: target.sessionID), !s.failed {
+                armed[key]?.inFlight = s
+                armed[key]?.inFlightSince = now
+            }
+        }
+        if armed.isEmpty { stopArmedTimer() }
+    }
+
+    /// The live connection just dropped (the sender's 10 s redial grace
+    /// started). On AC, move to the other transport right away instead of
+    /// redialing a dead one: USB link down with the cable still attached
+    /// (no usbmuxd detach, so the upstream failover never ran) -> WiFi;
+    /// WiFi down while a usable cable is attached -> USB.
+    fileprivate func linkLost(_ session: DeviceSession) {
+        guard ACPower.isOnAC(), autoConnectEnabled,
+              sessions.contains(where: { $0 === session }) else { return }
+        if session.onUSB {
+            guard let result = wifiService(for: session),
+                  StayConnectedPolicy.shouldFallBackToWiFi(onAC: true, onUSB: true, wifiAvailable: true)
+            else { return }
+            if let udid = session.usbUDID {
+                let hold = StayConnectedPolicy.nextUSBHold(previous: usbHoldLength[udid])
+                usbHoldLength[udid] = hold
+                usbHoldUntil[udid] = Date().addingTimeInterval(hold)
+            }
+            Log.info("stay-connected: USB link to \(session.id) dropped with the cable still attached — falling back to WiFi")
+            session.onUSB = false
+            session.wifiServiceName = serviceName(of: result)
+            session.sender.switchTransport(to: .tcp(result.endpoint))
+        } else if let device = usbDevices.first(where: { d in
+                      !usbHeld(d.udid) && !receiverClosedOnCable.contains(d.udid)
+                          && (d.udid == session.usbUDID
+                              || (session.deviceID != nil && installIDByUDID[d.udid] == session.deviceID)
+                              || (d.name != nil && (d.name == session.wifiServiceName || d.name == session.name)))
+                  }) {
+            Log.info("stay-connected: WiFi link to \(session.id) dropped — the cable is attached, moving to USB")
+            upgradeToUSB(session, device: device)
+        }
+    }
+}

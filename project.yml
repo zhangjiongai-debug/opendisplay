@@ -166,6 +166,7 @@ targets:
       - Mac/LogPolicies.swift
       - Mac/VideoEncoder.swift
       - Mac/MacSender.swift
+      - Mac/StayConnectedPolicy.swift
       - Mac/VirtualDisplay.swift
       - Mac/InputInjector.swift
       - Mac/Usbmux.swift
