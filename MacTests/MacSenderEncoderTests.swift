@@ -92,6 +92,23 @@ final class MacSenderEncoderTests: XCTestCase {
 
     // MARK: - Reconnect
 
+    func testOnlyReconnectRefinesCachedFrameAndFinishesWithoutNewCapture() throws {
+        _ = try sender.setupEncoderForTesting(configuration())
+        let frame = try buffer()
+        sender.onQueueForTesting { sender.simulateReadyForTesting(frame) }
+        submit(frame, times: 1)
+        sender.onQueueForTesting {
+            XCTAssertFalse(sender.refiningForTesting)
+            sender.simulateReadyForTesting(frame)
+        }
+        submit(frame, times: 1, from: 1)
+        XCTAssertTrue(sender.onQueueForTesting { sender.refiningForTesting })
+        let deadline = Date().addingTimeInterval(3)
+        while sender.onQueueForTesting({ sender.refiningForTesting }), Date() < deadline { usleep(1000) }
+        XCTAssertFalse(sender.onQueueForTesting { sender.refiningForTesting })
+        XCTAssertEqual(logged.lines(withPrefix: "settle refinement: 2 frames at 4.0x").count, 1)
+    }
+
     /// A frame in flight when the connection drops belongs to the old
     /// connection. The new peer's first frame, its keyframe, must not be
     /// refused as busy behind it.

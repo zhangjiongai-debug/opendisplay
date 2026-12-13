@@ -162,7 +162,13 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     private var dropsNetTotal = 0
     private var needsKeyframe = true
     private var connectionReady = false {
-        didSet { portal.setLink(connection, ready: connectionReady) }
+        didSet {
+            portal.setLink(connection, ready: connectionReady)
+            if !connectionReady {
+                refineAfterKeyframe = false
+                cancelSettleRefinement()
+            }
+        }
     }
     // Queue-confined. A reconnect can land on a different receiver app at the
     // same address (e.g. an H.264-only release build): until this connection's
@@ -386,19 +392,23 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Debounced replay after encoder/send backpressure drops a frame.
     /// At most one timer is active; each new drop resets the 30ms deadline.
     private var dropReplayTimer: DispatchSourceTimer?
+    // Only a reconnect arms a burst in production. Debug can still opt
+    // into the original every-idle experiment (#322).
+    private var refineAfterKeyframe = false
     #if DEBUG
-    /// Settle refinement (#322 step 2, Debug-only experiment): once capture has been
-    /// quiet for `refineIdleMs`, re-encode `lastPixelBuffer` for
-    /// `refineFrames` frames at `refineBoost` x the base bitrate. One timer,
-    /// cancelled and replaced by every changed capture frame.
-    private let refineFrames = UserDefaults.standard.integer(forKey: "refineFrames")
+    private let idleRefineFrames = UserDefaults.standard.integer(forKey: "refineFrames")
     private let refineBoost = UserDefaults.standard.object(forKey: "refineBoost") == nil
         ? 4.0 : UserDefaults.standard.double(forKey: "refineBoost")
     private let refineIdleMs = UserDefaults.standard.object(forKey: "refineIdleMs") == nil
         ? 150 : UserDefaults.standard.integer(forKey: "refineIdleMs")
+    #else
+    private let idleRefineFrames = 0
+    private let refineBoost = 4.0
+    private let refineIdleMs = 150
+    #endif
+    private var refineFrames: Int { idleRefineFrames > 0 ? idleRefineFrames : 2 }
     private var refineTimer: DispatchSourceTimer?
     private var refineRemaining = 0
-    #endif
     /// Bitrate the encoder was configured with; refinement restores it.
     private var baseBitrate = 0
 
@@ -1471,9 +1481,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         invalidateEncoder()
         virtualDisplay = nil   // releasing it removes the display
         cancelDropReplayTimer()
-        #if DEBUG
         queue.async { [weak self] in self?.cancelSettleRefinement() }
-        #endif
         queue.async { [weak self] in
             self?.dialTask?.cancel()
             // Unblock a start() that is still waiting for the hello.
@@ -1790,11 +1798,11 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             self.lastCursorSent = (-1, -1, false)
             self.cursorSessionGeneration = readyGeneration
         }
+        prepareConnectionKeyframe()
         everConnected = true
         awaitingWake = false
         consecutiveRefusals = 0
         disconnectedSince = nil
-        needsKeyframe = true   // new peer needs SPS/PPS + IDR
         resetFrameRateLimiterForReconnect()
         // Announce an already-running stream before enabling frame sends on
         // this socket, so the announcement is the first thing the new peer
@@ -2853,9 +2861,9 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         lastPixelBuffer = pixelBuffer
         lastCaptureAt = Date()
         capFrames += 1
-        #if DEBUG
-        scheduleSettleRefinement()
-        #endif
+        if refineTimer != nil || idleRefineFrames > 0 {
+            scheduleSettleRefinement()
+        }
 
         // No receiver, or a pipeline stage is backed up: skip this frame.
         guard connectionReady else { return }
@@ -2930,12 +2938,16 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         dropReplayTimer = nil
     }
 
-    #if DEBUG
+    private func prepareConnectionKeyframe() {
+        cancelSettleRefinement()
+        refineAfterKeyframe = everConnected
+        needsKeyframe = true   // new peer needs SPS/PPS + IDR
+    }
+
     /// Restart the settle countdown (must be called on `queue`). A changed
     /// frame also ends any refinement in progress and restores the base rate
     /// before that frame is encoded.
     private func scheduleSettleRefinement() {
-        guard refineFrames > 0 else { return }
         cancelSettleRefinement()
         let timer = DispatchSource.makeTimerSource(queue: queue)
         let interval = max(1, Int(ceil(1_000 / Double(activeStreamConfigurationSnapshot?.framesPerSecond ?? 60))))
@@ -2956,7 +2968,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func refineStep() {
-        guard !stopped, connectionReady, let pixelBuffer = lastPixelBuffer else {
+        guard refineTimer != nil, !stopped, connectionReady, let pixelBuffer = lastPixelBuffer else {
             cancelSettleRefinement()
             return
         }
@@ -2969,17 +2981,12 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         refineRemaining -= 1
         encode(pixelBuffer, pts: CMClockGetTime(CMClockGetHostTimeClock()),
                generation: captureGenerationNow)
-        if refineRemaining <= 0 {
-            refineTimer?.cancel()
-            refineTimer = nil
-            setEncoderBitrate(baseBitrate)
-        }
+        if refineRemaining <= 0 { cancelSettleRefinement() }
     }
 
     private func setEncoderBitrate(_ bitrate: Int) {
         encoder?.setBitrate(bitrate)
     }
-    #endif
 
     /// Re-encode the most recent pixel buffer once backpressure clears.
     private func replayLastFrameAfterDrop() {
@@ -3052,6 +3059,11 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             guard case .success(let frame) = result,
                   self.captureGenerationNow == generation,
                   self.connectionGeneration == deliveryGeneration else { return }
+            // Covers both fresh capture and the static-screen watchdog replay.
+            if forceKeyframe, self.connectionReady, self.refineAfterKeyframe {
+                self.refineAfterKeyframe = false
+                self.scheduleSettleRefinement()
+            }
             self.noteFrameDelivered()
             let capturedAtMs = Int64(frame.submittedAt.timeIntervalSince1970 * 1000)
             let sndMs = Int64(frame.emittedAt.timeIntervalSince1970 * 1000)
@@ -3310,6 +3322,15 @@ extension MacSender {
     }
 
     /// On `queue`.
+    func simulateReadyForTesting(_ frame: CVPixelBuffer) {
+        lastPixelBuffer = frame
+        prepareConnectionKeyframe()
+        everConnected = true
+        connectionReady = true
+    }
+
+    var refiningForTesting: Bool { refineTimer != nil }
+
     func scheduleReconnectForTesting() {
         scheduleReconnect()
     }
