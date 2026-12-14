@@ -130,6 +130,35 @@ final class MacSenderEncoderTests: XCTestCase {
         XCTAssertEqual(logged.lines(withPrefix: "settle refinement: 10 frames at 200Mbps").count, 1)
     }
 
+    /// A redial that a backgrounded receiver's kernel accepts gets no video:
+    /// no keyframe and no refinement burst until the receiver speaks on it.
+    /// Its first message (here stats; a hello or kf in the field) sends both.
+    func testAReadyConnectionGetsNoVideoUntilTheReceiverSpeaks() throws {
+        let encoder = try sender.setupEncoderForTesting(configuration())
+        let frame = try buffer()
+        sender.onQueueForTesting { sender.simulateReadyForTesting(frame) }
+        sender.onQueueForTesting {
+            sender.simulateReadyForTesting(frame, peerSpoke: false)
+            sender.replayKeyframeNowForTesting()
+            XCTAssertEqual(encoder.inFlight, 0)
+            XCTAssertTrue(sender.needsKeyframeForTesting)
+            sender.handleControlForTesting(#"{"type":"stats"}"#)
+            XCTAssertTrue(sender.peerLiveForTesting)
+        }
+        let deadline = Date().addingTimeInterval(3)
+        while Date() < deadline,
+              logged.lines(withPrefix: "settle refinement: 10 frames").isEmpty
+                || sender.onQueueForTesting({ sender.refiningForTesting }) {
+            usleep(1000)
+        }
+        XCTAssertFalse(sender.onQueueForTesting { sender.needsKeyframeForTesting })
+        XCTAssertEqual(logged.lines(withPrefix: "settle refinement: 10 frames").count, 1)
+    }
+
+    func testSilentRedialsBackOffTo30Seconds() {
+        XCTAssertEqual((0...5).map { MacSender.silentRedialDelay($0) }, [5, 10, 20, 30, 30, 30])
+    }
+
     /// A frame in flight when the connection drops belongs to the old
     /// connection. The new peer's first frame, its keyframe, must not be
     /// refused as busy behind it.

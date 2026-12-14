@@ -205,6 +205,17 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     // Liveness: both sides ping every 2s; if nothing arrives for 5s the link
     // is half-open (e.g. usbmuxd accepted but the device is gone) — reconnect.
     private var lastReceived = Date()
+    // Queue-confined. Whether the receiver has said anything on the current
+    // connection (hello, ping, stats, kf…) since it became ready or since it
+    // last went silent. A backgrounded iPad's kernel still accepts redials,
+    // so "connection ready" alone does not mean anyone reads the video: until
+    // the peer speaks, no frame (and no keyframe + refinement burst) is
+    // encoded for it.
+    private var peerLive = false
+    // Watchdog redials in a row that the receiver never answered. Spaces the
+    // next one out (see silentRedialDelay) so a backgrounded receiver is not
+    // redialled every 8 s. Reset when the peer speaks.
+    private var silentRedials = 0
 
     // Session created after the receiver went to sleep: it refuses
     // connections until its screen is back, so dial failures mean "asleep",
@@ -1835,15 +1846,10 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         if let selected = activeStreamConfigurationSnapshot, peerAcceptsActiveCodec {
             sendStreamConfiguration(selected, on: conn)
         }
+        // Nothing is encoded for this connection until the receiver speaks
+        // on it (peerBecameLive sends the keyframe + refinement then).
+        peerLive = false
         connectionReady = true
-        // A reconnect on a static screen has no capture frame to hang the IDR
-        // on; send it right after the stream announcement instead of
-        // waiting for the 2 s watchdog tick. A capture frame that arrives
-        // first takes the IDR and this becomes a no-op.
-        queue.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-            guard let self, self.connectionReady, self.needsKeyframe else { return }
-            self.replayKeyframeNow()
-        }
         // Keep cached pixels: ScreenCaptureKit stays quiet on a static
         // display, and the watchdog needs them to force the reconnect IDR.
         cancelDropReplayTimer()
@@ -2330,7 +2336,15 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     private func scheduleWatchdog() {
         queue.asyncAfter(deadline: .now() + 2.0) { [weak self] in
             guard let self, !self.stopped else { return }
-            if self.connectionReady, Date().timeIntervalSince(self.lastReceived) > 5 {
+            let silence = Date().timeIntervalSince(self.lastReceived)
+            if self.connectionReady, silence > 5, self.peerLive {
+                // Stop encoding into a socket nobody reads; the first message
+                // from the receiver resumes video with a fresh keyframe.
+                self.peerLive = false
+                self.cancelSettleRefinement()
+                Log.info("receiver silent for >5s — pausing video until it speaks")
+            }
+            if self.connectionReady, silence > Self.silentRedialDelay(self.silentRedials) {
                 // A suspended receiver app (user switched apps) goes silent
                 // like this while its kernel still accepts redials — the
                 // session and display are kept on purpose so the user's
@@ -2342,7 +2356,8 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                     // redial onto WiFi.
                     self.linkDied("silent for >5s")
                 } else {
-                    Log.info("watchdog: nothing from the phone for >5s — reconnecting")
+                    Log.info("watchdog: nothing from the phone for >\(Int(Self.silentRedialDelay(self.silentRedials)))s — reconnecting (next silent redial after \(Int(Self.silentRedialDelay(self.silentRedials + 1)))s)")
+                    self.silentRedials += 1
                     // Can't tell a backgrounded receiver from a brief stall here
                     // (both go silent while redials still succeed) — hedge.
                     Task { await self.status("\(self.endpointName) is silent — keeping the display (app in background or brief stall)") }
@@ -2360,7 +2375,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             }
             // A reconnect on a static screen produces no capture frames, so
             // the receiver would stay black — replay the last frame as IDR.
-            if self.connectionReady, self.needsKeyframe,
+            if self.connectionReady, self.peerLive, self.needsKeyframe,
                Date().timeIntervalSince(self.lastCaptureAt) > 1,
                 let pixelBuffer = self.lastPixelBuffer {
                 Log.info("static screen after reconnect to \(self.endpointName) — replaying last frame as keyframe")
@@ -2633,6 +2648,10 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private func handleControl(_ payload: Data) {
         lastReceived = Date()
+        if !peerLive {
+            peerLive = true
+            peerBecameLive()
+        }
         guard let obj = try? JSONSerialization.jsonObject(with: payload) as? [String: Any],
               let type = obj["type"] as? String else {
             handleUnparseableControlLogAction(
@@ -2905,7 +2924,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         }
 
         // No receiver, or a pipeline stage is backed up: skip this frame.
-        guard connectionReady else { return }
+        guard connectionReady, peerLive else { return }
         if shouldDropFrame(reason: "pending_encode") { return }  // encoder busy
         if shouldDropFrame(reason: "pending_sends") { return }   // TCP send queue full
 
@@ -3010,7 +3029,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func refineStep() {
-        guard refineTimer != nil, !stopped, connectionReady, let pixelBuffer = lastPixelBuffer else {
+        guard refineTimer != nil, !stopped, connectionReady, peerLive, let pixelBuffer = lastPixelBuffer else {
             cancelSettleRefinement()
             return
         }
@@ -3050,8 +3069,26 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     /// On `queue`. Send the pending IDR now from the cached frame instead of
     /// waiting for a capture frame (none comes on a static screen) or for the
     /// watchdog's 2 s tick.
+    /// Silence (seconds since the connection became ready or last heard
+    /// from) before the watchdog redials, after `redials` unanswered ones:
+    /// 5, 10, 20, then every 30 s. A receiver that comes back resets its
+    /// connection or answers on the open one, so this never delays a return.
+    static func silentRedialDelay(_ redials: Int) -> TimeInterval {
+        min(5 * pow(2, Double(min(redials, 8))), 30)
+    }
+
+    /// On `queue`. The receiver spoke after a (re)connect or after going
+    /// silent: send it a keyframe and the refinement burst. Deferred one turn
+    /// so a `kf` request or a hello that is being handled goes first; a
+    /// keyframe that was already sent makes this a no-op.
+    private func peerBecameLive() {
+        silentRedials = 0
+        needsKeyframe = true
+        queue.async { [weak self] in self?.replayKeyframeNow() }
+    }
+
     private func replayKeyframeNow() {
-        guard !stopped, connectionReady, needsKeyframe, let pixelBuffer = lastPixelBuffer else { return }
+        guard !stopped, connectionReady, peerLive, needsKeyframe, let pixelBuffer = lastPixelBuffer else { return }
         // A receiver that keeps asking (decoder errors) must not turn every
         // request into a 200 Mbps burst.
         if everConnected, Date().timeIntervalSince(lastResumeBurstAt) > 2 { refineAfterKeyframe = true }
@@ -3065,7 +3102,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
 
     /// Re-encode the most recent pixel buffer once backpressure clears.
     private func replayLastFrameAfterDrop() {
-        guard !stopped, connectionReady, let pixelBuffer = lastPixelBuffer else { return }
+        guard !stopped, connectionReady, peerLive, let pixelBuffer = lastPixelBuffer else { return }
         if isPipelineBackedUp() {
             scheduleDropReplayTimer()
             return
@@ -3399,12 +3436,16 @@ extension MacSender {
     }
 
     /// On `queue`.
-    func simulateReadyForTesting(_ frame: CVPixelBuffer) {
+    func simulateReadyForTesting(_ frame: CVPixelBuffer, peerSpoke: Bool = true) {
         lastPixelBuffer = frame
         prepareConnectionKeyframe()
         everConnected = true
+        peerLive = peerSpoke
         connectionReady = true
     }
+
+    func handleControlForTesting(_ json: String) { handleControl(Data(json.utf8)) }
+    var peerLiveForTesting: Bool { peerLive }
 
     var refiningForTesting: Bool { refineTimer != nil }
 
