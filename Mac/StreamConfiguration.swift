@@ -5,11 +5,14 @@ import Foundation
 /// scale the captured/encoded stream, so lower presets cut encode, transmit,
 /// and decode work at the cost of sharpness.
 enum StreamQuality: String, CaseIterable {
-    case max, ultra, best, balanced, fast
+    case max444, max, ultra, best, balanced, fast
+
+    /// Max and the experimental 4:4:4 on top of it share the encoder setup.
+    var isMaxFamily: Bool { self == .max || self == .max444 }
 
     var scale: Double {
         switch self {
-        case .max, .ultra, .best: return 1.0
+        case .max444, .max, .ultra, .best: return 1.0
         case .balanced: return 0.75
         case .fast: return 0.5
         }
@@ -17,7 +20,7 @@ enum StreamQuality: String, CaseIterable {
 
     var bitrate: Int {
         switch self {
-        case .max, .ultra: return 50_000_000
+        case .max444, .max, .ultra: return 50_000_000
         case .best: return 18_000_000
         case .balanced: return 10_000_000
         case .fast: return 6_000_000
@@ -26,6 +29,7 @@ enum StreamQuality: String, CaseIterable {
 
     var label: String {
         switch self {
+        case .max444: return "4:4:4 (实验)"
         case .max: return "Max"
         case .ultra: return "Ultra"
         case .best: return "Best"
@@ -36,6 +40,7 @@ enum StreamQuality: String, CaseIterable {
 
     var explanation: String {
         switch self {
+        case .max444: return "Experimental: Max for motion, then lossless 4:4:4 RGB tiles once the screen is still (~0.3 s). Needs the fork iPad app; otherwise the same as Max."
         case .max: return "Near-lossless frames (encoder quality 1.0, BT.709 tags). Sharpest text; heavy motion needs a fast link."
         case .ultra: return "Same resolution as Best at a higher bitrate (50 Mbps). Needs a fast link."
         case .best: return "Highest safe detail for this sender and display."
@@ -76,6 +81,9 @@ struct VideoStreamConfiguration: Equatable {
     /// Max on a receiver that advertised `chroma422`: HEVC Main 4:2:2
     /// 10-bit from a BGRA capture. Everyone else keeps 4:2:0 8-bit.
     var chroma422: Bool = false
+    /// 4:4:4 (实验) on a receiver that advertised `losslessTiles`: still
+    /// regions are refined with lossless BGRA tiles over the video.
+    var losslessTiles: Bool = false
 
     enum SelectionError: LocalizedError, Equatable {
         case invalidSource
@@ -183,14 +191,16 @@ struct VideoStreamConfiguration: Equatable {
                 fps = safeH264FrameRate(width: size.width, height: size.height,
                                         requested: fps)
             }
-            let chroma422 = quality == .max && codec == hevcCodec
+            let chroma422 = quality.isMaxFamily && codec == hevcCodec
                 && capability?.chroma422 == true
+            let losslessTiles = quality == .max444 && codec == hevcCodec
+                && capability?.losslessTiles == true
             // 4:2:2 10-bit measured ~16.6 ms/frame at 2732x2048 on M4:
             // 60 fps fits, more would not.
-            if chroma422 { fps = min(fps, 60) }
+            if chroma422 || losslessTiles { fps = min(fps, 60) }
             return Self(codec: codec, encodedSize: size, bitrate: quality.bitrate,
-                        framesPerSecond: fps, maxQuality: quality == .max,
-                        chroma422: chroma422)
+                        framesPerSecond: fps, maxQuality: quality.isMaxFamily,
+                        chroma422: chroma422, losslessTiles: losslessTiles)
         }
 
         // Prefer the most detailed valid receiver constraint set, then the

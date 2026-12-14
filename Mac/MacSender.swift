@@ -217,6 +217,17 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     // redialled every 8 s. Reset when the peer speaks.
     private var silentRedials = 0
 
+    // ── 4:4:4 (实验): lossless tiles over the video (queue-confined) ──────
+    private var tileRefinement = false
+    private var tileGrid: [LosslessTiles.Tile] = []
+    private var tileFrameSize = PixelSize(width: 0, height: 0)
+    /// Grid indices the receiver currently shows as lossless tiles; their
+    /// pixels equal `refinedBuffer`'s and the latest capture's.
+    private var refinedTiles = Set<Int>()
+    private var refinedBuffer: CVPixelBuffer?
+    private var tileTimer: DispatchSourceTimer?
+    private var tilePasses = 0
+
     // Session created after the receiver went to sleep: it refuses
     // connections until its screen is back, so dial failures mean "asleep",
     // not "app closed" — surface that instead of the usual hints. Cleared by
@@ -1399,7 +1410,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         // inside VideoToolbox. (`-pixfmt bgra` reverts for A/B testing.)
         // 4:2:2 needs the chroma 420v would already have thrown away: BGRA,
         // converted by VideoToolbox (~1 ms/frame at 2732x2048 on M4).
-        config.pixelFormat = selected.chroma422
+        config.pixelFormat = selected.chroma422 || selected.losslessTiles
             || UserDefaults.standard.string(forKey: "pixfmt") == "bgra"
             ? kCVPixelFormatType_32BGRA
             : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
@@ -1407,7 +1418,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         // the encoder for ~13ms — headroom prevents SCK starvation drops.
         config.queueDepth = 8
         config.showsCursor = !localCursor
-        if quality == .max {
+        if quality.isMaxFamily {
             // Explicit BT.709 conversion from an sRGB source; still video
             // range 4:2:0, which is what every receiver's shader expects.
             config.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
@@ -1494,6 +1505,10 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
 
     func stop() {
         stopped = true
+        queue.async { [weak self] in
+            self?.tileTimer?.cancel()
+            self?.tileTimer = nil
+        }
         portal.stop()
         invalidateCapturePipeline(discardingLastFrame: true)
         stopCursorPositionEcho()
@@ -1852,6 +1867,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         // Nothing is encoded for this connection until the receiver speaks
         // on it (peerBecameLive sends the keyframe + refinement then).
         peerLive = false
+        resetRefinedTiles()
         connectionReady = true
         // Keep cached pixels: ScreenCaptureKit stays quiet on a static
         // display, and the watchdog needs them to force the reconnect IDR.
@@ -2887,6 +2903,9 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         encoderReference.replace(with: created)
         baseBitrate = bitrate
         refineBoostActive = false   // a new session starts at the base rate
+        let tiles = configuration.losslessTiles
+        let tileSize = configuration.encodedSize
+        queue.async { [weak self] in self?.configureTileRefinement(tiles, size: tileSize) }
         Log.info(Self.encoderReadyLine(configuration, bitrate: baseBitrate, quality: quality,
                                        rateControl: created.rateControl))
         return created
@@ -2898,7 +2917,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                                  quality: StreamQuality,
                                  rateControl: VideoEncoder.RateControl) -> String {
         let size = configuration.encodedSize
-        return "encoder ready: \(size.width)x\(size.height) \(configuration.codec.uppercased()) \(bitrate / 1_000_000)Mbps @\(configuration.framesPerSecond)fps quality=\(quality.rawValue) lowLatencyRC=\(rateControl == .lowLatency)\(rateControl == .standardAfterFallback ? " (fallback)" : "")\(configuration.chroma422 ? " chroma=4:2:2/10-bit" : "")"
+        return "encoder ready: \(size.width)x\(size.height) \(configuration.codec.uppercased()) \(bitrate / 1_000_000)Mbps @\(configuration.framesPerSecond)fps quality=\(quality.rawValue) lowLatencyRC=\(rateControl == .lowLatency)\(rateControl == .standardAfterFallback ? " (fallback)" : "")\(configuration.chroma422 ? " chroma=4:2:2/10-bit" : "")\(configuration.losslessTiles ? " tiles=4:4:4-lossless" : "")"
     }
 
     // MARK: - Capture callback
@@ -2919,6 +2938,9 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             return
         }
 
+        if tileRefinement, connectionReady, peerLive {
+            invalidateRefinedTiles(against: pixelBuffer)
+        }
         lastPixelBuffer = pixelBuffer
         lastCaptureAt = Date()
         capFrames += 1
@@ -3072,6 +3094,132 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     /// On `queue`. Send the pending IDR now from the cached frame instead of
     /// waiting for a capture frame (none comes on a static screen) or for the
     /// watchdog's 2 s tick.
+    // MARK: - 4:4:4 (实验) lossless tiles
+
+    /// Seconds of stillness before a still screen is refined.
+    static let tileStillDelay: TimeInterval = 0.25
+
+    /// On `queue`.
+    private func configureTileRefinement(_ enabled: Bool, size: PixelSize) {
+        tileRefinement = enabled
+        tileFrameSize = size
+        tileGrid = enabled ? LosslessTiles.grid(width: size.width, height: size.height) : []
+        resetRefinedTiles()
+        tileTimer?.cancel()
+        tileTimer = nil
+        guard enabled else { return }
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 0.1, repeating: 0.1, leeway: .milliseconds(20))
+        timer.setEventHandler { [weak self] in self?.refineStillTiles() }
+        timer.resume()
+        tileTimer = timer
+        Log.info("4:4:4 tiles: on, \(tileGrid.count) tiles of \(LosslessTiles.tileSize)px over \(size.width)x\(size.height)")
+    }
+
+    private func resetRefinedTiles() {
+        refinedTiles.removeAll()
+        refinedBuffer = nil
+    }
+
+    /// A new capture: drop the lossless tiles whose pixels changed, so the
+    /// receiver shows the video there again.
+    private func invalidateRefinedTiles(against pixelBuffer: CVPixelBuffer) {
+        guard !refinedTiles.isEmpty, let refined = refinedBuffer,
+              refined !== pixelBuffer else { return }
+        guard CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_32BGRA,
+              CVPixelBufferGetWidth(pixelBuffer) == tileFrameSize.width,
+              CVPixelBufferGetHeight(pixelBuffer) == tileFrameSize.height else {
+            clearAllRefinedTiles()
+            return
+        }
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        CVPixelBufferLockBaseAddress(refined, .readOnly)
+        defer {
+            CVPixelBufferUnlockBaseAddress(refined, .readOnly)
+            CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly)
+        }
+        guard let a = CVPixelBufferGetBaseAddress(pixelBuffer),
+              let b = CVPixelBufferGetBaseAddress(refined) else { return }
+        let rowA = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        let rowB = CVPixelBufferGetBytesPerRow(refined)
+        var cleared: [LosslessTiles.Tile] = []
+        for index in refinedTiles where index < tileGrid.count {
+            let tile = tileGrid[index]
+            if LosslessTiles.differs(tile, a, bytesPerRowA: rowA, b, bytesPerRowB: rowB) {
+                cleared.append(tile)
+            }
+        }
+        guard !cleared.isEmpty else { return }
+        for tile in cleared {
+            if let index = tileGrid.firstIndex(of: tile) { refinedTiles.remove(index) }
+        }
+        sendTileClear(cleared)
+    }
+
+    private func clearAllRefinedTiles() {
+        guard !refinedTiles.isEmpty else { return }
+        refinedTiles.removeAll()
+        refinedBuffer = nil
+        sendJSONFrame("{\"type\":\"tileReset\"}")
+    }
+
+    private func sendTileClear(_ tiles: [LosslessTiles.Tile]) {
+        let coordinates = tiles.flatMap { [$0.x, $0.y] }.map(String.init).joined(separator: ",")
+        sendJSONFrame("{\"type\":\"tileClear\",\"t\":[\(coordinates)]}")
+    }
+
+    /// Timer on `queue`: once the screen has been still for
+    /// `tileStillDelay`, send every tile the receiver does not yet show
+    /// losslessly.
+    private func refineStillTiles() {
+        guard tileRefinement, !stopped, connectionReady, peerLive,
+              let pixelBuffer = lastPixelBuffer,
+              refinedTiles.count < tileGrid.count,
+              Date().timeIntervalSince(lastCaptureAt) >= Self.tileStillDelay,
+              CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_32BGRA,
+              CVPixelBufferGetWidth(pixelBuffer) == tileFrameSize.width,
+              CVPixelBufferGetHeight(pixelBuffer) == tileFrameSize.height,
+              let connection else { return }
+        pipelineLock.lock()
+        let idle = pendingSends == 0 && !encoderIsBusy
+        pipelineLock.unlock()
+        guard idle else { return }
+        let started = Date()
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return }
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        var sentBytes = 0
+        var sentTiles = 0
+        for (index, tile) in tileGrid.enumerated() where !refinedTiles.contains(index) {
+            let payload = LosslessTiles.payload(tile, frameWidth: tileFrameSize.width,
+                                                frameHeight: tileFrameSize.height,
+                                                base: base, bytesPerRow: bytesPerRow)
+            var header = UInt32(payload.count).bigEndian
+            var frame = Data(bytes: &header, count: 4)
+            frame.append(payload)
+            sentBytes += frame.count
+            sentTiles += 1
+            pipelineLock.lock()
+            pendingSends += 1
+            pipelineLock.unlock()
+            connection.send(content: frame, completion: .contentProcessed { [weak self] error in
+                guard let self else { return }
+                self.pipelineLock.lock()
+                self.pendingSends -= 1
+                self.pipelineLock.unlock()
+                if let error { Log.info("tile send error: \(error)") }
+                self.bytesSent += frame.count
+            })
+            refinedTiles.insert(index)
+        }
+        refinedBuffer = pixelBuffer
+        tilePasses += 1
+        if tilePasses <= 3 || tilePasses % 50 == 0 {
+            Log.info("4:4:4 tiles: pass \(tilePasses) sent \(sentTiles) tiles, \(sentBytes / 1024) KB in \(Int(Date().timeIntervalSince(started) * 1000)) ms")
+        }
+    }
+
     /// Silence (seconds since the connection became ready or last heard
     /// from) before the watchdog redials, after `redials` unanswered ones:
     /// 5, 10, 20, then every 30 s. A receiver that comes back resets its
@@ -3086,6 +3234,12 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     /// keyframe that was already sent makes this a no-op.
     private func peerBecameLive() {
         silentRedials = 0
+        // The receiver may have lost its overlay (new app process, new
+        // connection): start the lossless tiles over.
+        if tileRefinement {
+            resetRefinedTiles()
+            sendJSONFrame("{\"type\":\"tileReset\"}")
+        }
         needsKeyframe = true
         queue.async { [weak self] in self?.replayKeyframeNow() }
     }
@@ -3283,6 +3437,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             "framesPerSecond": configuration.framesPerSecond,
         ]
         if configuration.chroma422 { selected["chroma"] = "422-10" }
+        if configuration.losslessTiles { selected["tiles"] = "bgra-lz4" }
         guard let data = try? JSONSerialization.data(withJSONObject: selected),
               let json = String(data: data, encoding: .utf8) else { return }
         if let readyConnection {

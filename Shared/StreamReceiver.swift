@@ -278,6 +278,17 @@ final class StreamReceiver: ObservableObject {
     private var chroma422Withdrawn = false
     private var chroma422DecodeErrors = 0
     private var chroma422LayerFailures = 0
+    // 4:4:4 (实验): lossless tiles laid over the video by the view. Withdrawn
+    // (next hello stops offering them) after repeated undecodable tiles.
+    private var losslessTilesWithdrawn = false
+    private var tileFailures = 0
+    /// Main thread. A lossless tile: its image and where it goes, as a
+    /// fraction of the video; key identifies it for tileClear.
+    var onTile: ((_ image: CGImage, _ normalizedRect: CGRect, _ key: Int) -> Void)?
+    /// Main thread. Tiles (by key) that changed: show the video there again.
+    var onTilesClear: ((_ keys: [Int]) -> Void)?
+    /// Main thread. Drop every tile.
+    var onTilesReset: (() -> Void)?
     private var maxEncodeWide: Int?
     private var maxEncodeHigh: Int?
     /// Decoder throughput ceiling advertised in `hello.videoCaps`
@@ -864,6 +875,14 @@ final class StreamReceiver: ObservableObject {
             macCapFps = obj["capFps"] as? Int ?? macCapFps
         case "cursor":
             applyCursor(obj)
+        case "tileClear":
+            guard let coordinates = obj["t"] as? [Int], coordinates.count >= 2 else { return }
+            let keys = stride(from: 0, to: coordinates.count - 1, by: 2).map {
+                LosslessTiles.Tile(x: coordinates[$0], y: coordinates[$0 + 1], width: 0, height: 0).key
+            }
+            DispatchQueue.main.async { self.onTilesClear?(keys) }
+        case "tileReset":
+            DispatchQueue.main.async { self.onTilesReset?() }
         case "cursorImg":
             guard let b64 = obj["png"] as? String,
                   let png = Data(base64Encoded: b64),
@@ -910,6 +929,7 @@ final class StreamReceiver: ObservableObject {
             let chroma = obj["chroma"] as? String
             chroma422DecodeErrors = 0
             chroma422LayerFailures = 0
+            DispatchQueue.main.async { self.onTilesReset?() }
             Log.info("stream configuration: \(codec.uppercased()) \(width)x\(height) @\(fps)fps"
                 + (chroma.map { " chroma=\($0)" } ?? ""))
         case WireMessage.power:
@@ -965,7 +985,28 @@ final class StreamReceiver: ObservableObject {
         }
     }
 
+    /// On `queue`. A 4:4:4 (实验) tile: decode and hand it to the view.
+    private func handleLosslessTile(_ data: Data) {
+        guard !renderingPaused else { return }
+        guard let decoded = LosslessTiles.decode(data), let image = LosslessTiles.image(decoded) else {
+            tileFailures += 1
+            if tileFailures >= 5, !losslessTilesWithdrawn {
+                losslessTilesWithdrawn = true
+                Log.info("lossless tiles failed \(tileFailures)x — no longer offering them")
+                DispatchQueue.main.async { self.onTilesReset?() }
+                if let connection { sendHello(on: connection) }
+            }
+            return
+        }
+        let fw = Double(decoded.frameWidth), fh = Double(decoded.frameHeight)
+        let tile = decoded.tile
+        let rect = CGRect(x: Double(tile.x) / fw, y: Double(tile.y) / fh,
+                          width: Double(tile.width) / fw, height: Double(tile.height) / fh)
+        DispatchQueue.main.async { self.onTile?(image, rect, tile.key) }
+    }
+
     private func resetStreamState() {
+        DispatchQueue.main.async { self.onTilesReset?() }
         buffer.removeAll(keepingCapacity: true)
         formatDesc = nil
         streamCodec = "h264"
@@ -1022,6 +1063,7 @@ final class StreamReceiver: ObservableObject {
             if let v = hevc.maxPixelsPerSecond ?? maxPixelsPerSecond { entry["maxPixelsPerSecond"] = v }
             // Additive: older Macs ignore it; newer ones send Max as 4:2:2 10-bit.
             if hevc.chroma422 == true, !chroma422Withdrawn { entry["chroma422"] = true }
+            if hevc.losslessTiles == true, !losslessTilesWithdrawn { entry["losslessTiles"] = true }
             videoCaps.append(entry)
         }
         hello["videoCaps"] = videoCaps
@@ -1241,6 +1283,10 @@ final class StreamReceiver: ObservableObject {
         // against multi-KB JSON (cursor sprites are base64, NUL-free).
         if data.count < 32_768, data.first == UInt8(ascii: "{"), !data.contains(0x00) {
             handleVideoChannelJSON(data)
+            return
+        }
+        if LosslessTiles.isTilePayload(data) {
+            handleLosslessTile(data)
             return
         }
 

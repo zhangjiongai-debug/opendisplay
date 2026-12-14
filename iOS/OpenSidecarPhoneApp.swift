@@ -622,7 +622,9 @@ final class ReceiverModel: ObservableObject {
             hevc: decodesHEVC
                 ? VideoCapability(codec: "hevc", maxWidth: longSide, maxHeight: longSide,
                                   maxFrameRate: 60,
-                                  chroma422: decodesHEVC422 ? true : nil)
+                                  chroma422: decodesHEVC422 ? true : nil,
+                                  // 4:4:4 (实验) overlay; -disableTiles YES turns it off.
+                                  losslessTiles: UserDefaults.standard.bool(forKey: "disableTiles") ? nil : true)
                 : nil)
         receiver.setPanel(pixelsWide: w, pixelsHigh: h, scale: scale,
                           displayMaxFrameRate: displayMaxFrameRate,
@@ -833,6 +835,11 @@ struct VideoLayerView: UIViewRepresentable {
         receiver.onCursorImage = { [weak view] image, anchor, normSize in
             view?.setCursorSprite(image, anchor: anchor, normSize: normSize)
         }
+        receiver.onTile = { [weak view] image, rect, key in
+            view?.setTile(image, normalizedRect: rect, key: key)
+        }
+        receiver.onTilesClear = { [weak view] keys in view?.clearTiles(keys) }
+        receiver.onTilesReset = { [weak view] in view?.resetTiles() }
         // Replay the sprite/position that arrived before this view existed
         // (first frames land after the connect-time sprite) or that the
         // previous view held (metal-renderer toggle rebuilds the view tree).
@@ -868,6 +875,56 @@ struct VideoLayerView: UIViewRepresentable {
             return layer
         }()
         private var cursorNormSize = CGSize.zero
+
+        // 4:4:4 (实验): lossless tiles over the video, under the cursor.
+        private let tileLayer: CALayer = {
+            let layer = CALayer()
+            layer.zPosition = 5
+            layer.masksToBounds = true
+            layer.actions = ["position": NSNull(), "bounds": NSNull(), "frame": NSNull(),
+                             "sublayers": NSNull(), "hidden": NSNull()]
+            return layer
+        }()
+        private var tiles: [Int: (layer: CALayer, rect: CGRect)] = [:]
+
+        func setTile(_ image: CGImage, normalizedRect: CGRect, key: Int) {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            if tileLayer.superlayer == nil { layer.addSublayer(tileLayer) }
+            let tile = tiles[key]?.layer ?? {
+                let layer = CALayer()
+                layer.actions = ["contents": NSNull(), "position": NSNull(),
+                                 "bounds": NSNull(), "frame": NSNull()]
+                layer.magnificationFilter = .nearest
+                tileLayer.addSublayer(layer)
+                return layer
+            }()
+            tile.contents = image
+            tiles[key] = (tile, normalizedRect)
+            place(tile, normalizedRect)
+            CATransaction.commit()
+        }
+
+        func clearTiles(_ keys: [Int]) {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            for key in keys { tiles.removeValue(forKey: key)?.layer.removeFromSuperlayer() }
+            CATransaction.commit()
+        }
+
+        func resetTiles() {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            for (_, tile) in tiles { tile.layer.removeFromSuperlayer() }
+            tiles.removeAll()
+            CATransaction.commit()
+        }
+
+        private func place(_ tile: CALayer, _ rect: CGRect) {
+            let size = tileLayer.bounds.size
+            tile.frame = CGRect(x: rect.minX * size.width, y: rect.minY * size.height,
+                                width: rect.width * size.width, height: rect.height * size.height)
+        }
         private var cursorNorm = CGPoint(x: 0.5, y: 0.5)
         private var cursorVisible = false
 
@@ -975,6 +1032,9 @@ struct VideoLayerView: UIViewRepresentable {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             if cursorLayer.superlayer == nil { layer.addSublayer(cursorLayer) }
+            if tileLayer.superlayer == nil { layer.addSublayer(tileLayer) }
+            tileLayer.frame = videoRect() ?? bounds
+            for (_, tile) in tiles { place(tile.layer, tile.rect) }
             updateCursorLayout()
             CATransaction.commit()
             // Rotation diagnostics — one line per layout change.

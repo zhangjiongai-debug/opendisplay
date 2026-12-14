@@ -421,7 +421,7 @@ final class StreamConfigurationTests: XCTestCase {
     }
 
     func testUltraIsBestResolutionAt50MbpsAndListedFirst() throws {
-        XCTAssertEqual(StreamQuality.allCases.dropFirst().first, .ultra)
+        XCTAssertEqual(StreamQuality.allCases.dropFirst(2).first, .ultra)
         XCTAssertEqual(StreamQuality.ultra.bitrate, 50_000_000)
         XCTAssertEqual(StreamQuality.best.bitrate, 18_000_000)
         XCTAssertEqual(StreamQuality(rawValue: "ultra"), .ultra)
@@ -435,7 +435,7 @@ final class StreamConfigurationTests: XCTestCase {
     }
 
     func testMaxIsListedFirstAndOnlyMaxAsksForMaxEncoderQuality() throws {
-        XCTAssertEqual(StreamQuality.allCases, [.max, .ultra, .best, .balanced, .fast])
+        XCTAssertEqual(StreamQuality.allCases, [.max444, .max, .ultra, .best, .balanced, .fast])
         XCTAssertEqual(StreamQuality(rawValue: "max"), .max)
         let panel = PixelSize(width: 2732, height: 2048)
         let max = try VideoStreamConfiguration.make(source: panel, quality: .max)
@@ -485,5 +485,34 @@ final class StreamConfigurationTests: XCTestCase {
         let new = try JSONDecoder().decode(
             VideoCapability.self, from: Data(#"{"codec":"hevc","chroma422":true}"#.utf8))
         XCTAssertEqual(new.chroma422, true)
+    }
+
+    /// 4:4:4 (实验) adds lossless tiles only for a receiver that offers them;
+    /// anywhere else it is exactly Max.
+    func testMax444UsesLosslessTilesOnlyForAReceiverThatOffersThem() throws {
+        let panel = PixelSize(width: 2732, height: 2048)
+        func make(_ quality: StreamQuality, tiles: Bool?, chroma422: Bool? = true) throws -> VideoStreamConfiguration {
+            try VideoStreamConfiguration.make(
+                source: panel, quality: quality, codec: VideoStreamConfiguration.hevcCodec,
+                receiverCapabilities: [
+                    VideoCapability(codec: "h264", maxFrameRate: 60),
+                    VideoCapability(codec: "hevc", maxWidth: 2732, maxHeight: 2732,
+                                    maxFrameRate: 60, chroma422: chroma422, losslessTiles: tiles),
+                ])
+        }
+        let tiles = try make(.max444, tiles: true)
+        XCTAssertTrue(tiles.losslessTiles)
+        XCTAssertTrue(tiles.chroma422)
+        XCTAssertTrue(tiles.maxQuality)
+        XCTAssertEqual(tiles.encodedSize, panel)
+        XCTAssertLessThanOrEqual(tiles.framesPerSecond, 60)
+        XCTAssertEqual(try make(.max444, tiles: nil), try make(.max, tiles: nil))
+        XCTAssertEqual(try make(.max444, tiles: nil, chroma422: nil), try make(.max, tiles: nil, chroma422: nil))
+        XCTAssertFalse(try make(.max, tiles: true).losslessTiles)
+        XCTAssertFalse(try make(.ultra, tiles: true).losslessTiles)
+        XCTAssertFalse(try VideoStreamConfiguration.make(source: panel, quality: .max444).losslessTiles)
+        XCTAssertEqual(StreamQuality(rawValue: "max444"), .max444)
+        XCTAssertNil(try JSONDecoder().decode(
+            VideoCapability.self, from: Data(#"{"codec":"hevc"}"#.utf8)).losslessTiles)
     }
 }
