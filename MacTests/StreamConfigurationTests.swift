@@ -419,4 +419,18 @@ final class StreamConfigurationTests: XCTestCase {
         XCTAssertEqual(capability.maxWidth, 4096)
         XCTAssertNil(capability.maxHeight)
     }
+
+    func testUltraIsBestResolutionAt50MbpsAndListedFirst() throws {
+        XCTAssertEqual(StreamQuality.allCases.first, .ultra)
+        XCTAssertEqual(StreamQuality.ultra.bitrate, 50_000_000)
+        XCTAssertEqual(StreamQuality.best.bitrate, 18_000_000)
+        XCTAssertEqual(StreamQuality(rawValue: "ultra"), .ultra)
+        let panel = PixelSize(width: 2732, height: 2048)
+        let ultra = try VideoStreamConfiguration.make(source: panel, quality: .ultra)
+        let best = try VideoStreamConfiguration.make(source: panel, quality: .best)
+        XCTAssertEqual(ultra.encodedSize, best.encodedSize)
+        XCTAssertEqual(ultra.framesPerSecond, best.framesPerSecond)
+        XCTAssertEqual(ultra.bitrate, 50_000_000)
+        XCTAssertEqual(best.bitrate, 18_000_000)
+    }
 }

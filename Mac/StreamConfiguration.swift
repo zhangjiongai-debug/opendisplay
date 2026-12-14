@@ -5,11 +5,11 @@ import Foundation
 /// scale the captured/encoded stream, so lower presets cut encode, transmit,
 /// and decode work at the cost of sharpness.
 enum StreamQuality: String, CaseIterable {
-    case best, balanced, fast
+    case ultra, best, balanced, fast
 
     var scale: Double {
         switch self {
-        case .best: return 1.0
+        case .ultra, .best: return 1.0
         case .balanced: return 0.75
         case .fast: return 0.5
         }
@@ -17,6 +17,7 @@ enum StreamQuality: String, CaseIterable {
 
     var bitrate: Int {
         switch self {
+        case .ultra: return 50_000_000
         case .best: return 18_000_000
         case .balanced: return 10_000_000
         case .fast: return 6_000_000
@@ -25,6 +26,7 @@ enum StreamQuality: String, CaseIterable {
 
     var label: String {
         switch self {
+        case .ultra: return "Ultra"
         case .best: return "Best"
         case .balanced: return "Balanced"
         case .fast: return "Fast"
@@ -33,6 +35,7 @@ enum StreamQuality: String, CaseIterable {
 
     var explanation: String {
         switch self {
+        case .ultra: return "Same resolution as Best at a higher bitrate (50 Mbps). Needs a fast link."
         case .best: return "Highest safe detail for this sender and display."
         case .balanced: return "Lower capture resolution for less latency and bandwidth."
         case .fast: return "Lowest latency and bandwidth, with a softer image. Good for WiFi."
