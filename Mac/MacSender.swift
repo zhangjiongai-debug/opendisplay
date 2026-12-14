@@ -1397,7 +1397,10 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         config.minimumFrameInterval = CMTime(value: 1, timescale: 120)
         // 420v matches the encoder's native input — skips a BGRA→YUV conversion
         // inside VideoToolbox. (`-pixfmt bgra` reverts for A/B testing.)
-        config.pixelFormat = UserDefaults.standard.string(forKey: "pixfmt") == "bgra"
+        // 4:2:2 needs the chroma 420v would already have thrown away: BGRA,
+        // converted by VideoToolbox (~1 ms/frame at 2732x2048 on M4).
+        config.pixelFormat = selected.chroma422
+            || UserDefaults.standard.string(forKey: "pixfmt") == "bgra"
             ? kCVPixelFormatType_32BGRA
             : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         // One buffer is held permanently (keyframe replay) and one sits in
@@ -2895,7 +2898,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                                  quality: StreamQuality,
                                  rateControl: VideoEncoder.RateControl) -> String {
         let size = configuration.encodedSize
-        return "encoder ready: \(size.width)x\(size.height) \(configuration.codec.uppercased()) \(bitrate / 1_000_000)Mbps @\(configuration.framesPerSecond)fps quality=\(quality.rawValue) lowLatencyRC=\(rateControl == .lowLatency)\(rateControl == .standardAfterFallback ? " (fallback)" : "")"
+        return "encoder ready: \(size.width)x\(size.height) \(configuration.codec.uppercased()) \(bitrate / 1_000_000)Mbps @\(configuration.framesPerSecond)fps quality=\(quality.rawValue) lowLatencyRC=\(rateControl == .lowLatency)\(rateControl == .standardAfterFallback ? " (fallback)" : "")\(configuration.chroma422 ? " chroma=4:2:2/10-bit" : "")"
     }
 
     // MARK: - Capture callback
@@ -3272,13 +3275,14 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     /// unknown control type and continue decoding the unchanged H.264 stream.
     private func sendStreamConfiguration(_ configuration: VideoStreamConfiguration,
                                          on readyConnection: NWConnection? = nil) {
-        let selected: [String: Any] = [
+        var selected: [String: Any] = [
             "type": WireMessage.streamConfig,
             "codec": configuration.codec,
             "width": configuration.encodedSize.width,
             "height": configuration.encodedSize.height,
             "framesPerSecond": configuration.framesPerSecond,
         ]
+        if configuration.chroma422 { selected["chroma"] = "422-10" }
         guard let data = try? JSONSerialization.data(withJSONObject: selected),
               let json = String(data: data, encoding: .utf8) else { return }
         if let readyConnection {

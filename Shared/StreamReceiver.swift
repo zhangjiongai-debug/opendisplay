@@ -273,6 +273,11 @@ final class StreamReceiver: ObservableObject {
     /// In the current orientation (PROTOCOL.md 6.5): a rotating receiver
     /// swaps them through `setDecodeLimits`.
     private var hevcCapability: VideoCapability?
+    // Set when a 4:2:2 10-bit stream failed to decode or display here: the
+    // next hello stops offering chroma422 and the Mac drops back to 4:2:0.
+    private var chroma422Withdrawn = false
+    private var chroma422DecodeErrors = 0
+    private var chroma422LayerFailures = 0
     private var maxEncodeWide: Int?
     private var maxEncodeHigh: Int?
     /// Decoder throughput ceiling advertised in `hello.videoCaps`
@@ -902,7 +907,11 @@ final class StreamReceiver: ObservableObject {
             let width = obj["width"] as? Int ?? 0
             let height = obj["height"] as? Int ?? 0
             let fps = obj["framesPerSecond"] as? Int ?? 0
-            Log.info("stream configuration: \(codec.uppercased()) \(width)x\(height) @\(fps)fps")
+            let chroma = obj["chroma"] as? String
+            chroma422DecodeErrors = 0
+            chroma422LayerFailures = 0
+            Log.info("stream configuration: \(codec.uppercased()) \(width)x\(height) @\(fps)fps"
+                + (chroma.map { " chroma=\($0)" } ?? ""))
         case WireMessage.power:
             let action = (obj["action"] as? String).flatMap(PowerAction.init(rawValue:))
             guard let action, powerActions.contains(action),
@@ -1011,6 +1020,8 @@ final class StreamReceiver: ObservableObject {
             if let v = hevc.maxFrameRate { entry["maxFrameRate"] = v }
             // The decode budget describes the device's decoder, not a codec.
             if let v = hevc.maxPixelsPerSecond ?? maxPixelsPerSecond { entry["maxPixelsPerSecond"] = v }
+            // Additive: older Macs ignore it; newer ones send Max as 4:2:2 10-bit.
+            if hevc.chroma422 == true, !chroma422Withdrawn { entry["chroma422"] = true }
             videoCaps.append(entry)
         }
         hello["videoCaps"] = videoCaps
@@ -1450,6 +1461,10 @@ final class StreamReceiver: ObservableObject {
                 Log.info("display layer failed (\(String(describing: displayLayer.error))) — flushing")
                 decodeFlushes += 1
                 displayLayer.flush()
+                if HEVC422.isChroma422(formatDesc) {
+                    chroma422LayerFailures += 1
+                    if chroma422LayerFailures >= 3 { withdrawChroma422("display layer failed") }
+                }
             }
             onFrameEnqueued?()
             displayLayer.enqueue(sample)
@@ -1579,8 +1594,12 @@ final class StreamReceiver: ObservableObject {
         // NV12: the decoder's native output — BGRA would add a conversion
         // pass inside VideoToolbox (measured ~7ms); the YUV→RGB happens in
         // the renderer's fragment shader instead (~free).
+        // A 4:2:2 10-bit stream (Max, when we offered chroma422) decodes to
+        // its own native two-plane 16-bit format; the renderer handles both.
+        let is422 = HEVC422.isChroma422(formatDesc)
         let attrs: [CFString: Any] = [
-            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            kCVPixelBufferPixelFormatTypeKey: is422
+                ? HEVC422.pixelFormat : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
             kCVPixelBufferMetalCompatibilityKey: true,
         ]
         var session: VTDecompressionSession?
@@ -1588,7 +1607,10 @@ final class StreamReceiver: ObservableObject {
             allocator: nil, formatDescription: formatDesc, decoderSpecification: nil,
             imageBufferAttributes: attrs as CFDictionary, outputCallback: nil,
             decompressionSessionOut: &session)
-        if status != noErr { Log.info("VTDecompressionSessionCreate failed: \(status)") }
+        if status != noErr {
+            Log.info("VTDecompressionSessionCreate failed: \(status)")
+            if is422 { withdrawChroma422("decoder session failed (\(status))") }
+        }
         decompressionSession = session
     }
 
@@ -1603,6 +1625,7 @@ final class StreamReceiver: ObservableObject {
         ) { [weak self] status, _, imageBuffer, _, _ in
             guard let self else { return }
             if status == noErr, let imageBuffer {
+                self.chroma422DecodeErrors = 0
                 self.decodeWindow.append(self.nowMs - t0)
                 self.onDecodedFrame?(imageBuffer, captureMs)
             } else {
@@ -1610,6 +1633,7 @@ final class StreamReceiver: ObservableObject {
                     Log.info("decode output error: \(status) imageBuffer=\(imageBuffer != nil)")
                 }
                 self.decodeErrorCount += 1
+                self.noteChroma422DecodeError()
                 // Joined mid-GOP (e.g. the renderer attached after the
                 // connect-time IDR, and periodic keyframes are off) — ask
                 // the Mac for a fresh sync point.
@@ -1622,8 +1646,25 @@ final class StreamReceiver: ObservableObject {
             if decodeErrorCount % 60 == 1 {
                 Log.info("decode call error: \(status) (\(decodeErrorCount) total)")
             }
+            noteChroma422DecodeError()
             requestKeyframeIfNeeded()
         }
+    }
+
+    /// A run of failed 4:2:2 decodes (not one mid-GOP join) withdraws it.
+    private func noteChroma422DecodeError() {
+        guard let formatDesc, HEVC422.isChroma422(formatDesc) else { return }
+        chroma422DecodeErrors += 1
+        if chroma422DecodeErrors >= 30 { withdrawChroma422("\(chroma422DecodeErrors) decode errors") }
+    }
+
+    /// Stop offering 4:2:2 10-bit for the rest of this run and tell the Mac,
+    /// which reconfigures the stream to 4:2:0 8-bit.
+    private func withdrawChroma422(_ reason: String) {
+        guard !chroma422Withdrawn else { return }
+        chroma422Withdrawn = true
+        Log.info("4:2:2 10-bit stream failed here (\(reason)) — asking for 4:2:0")
+        if let connection { sendHello(on: connection) }
     }
 
     private var lastKeyframeRequest = Date.distantPast

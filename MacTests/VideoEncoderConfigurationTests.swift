@@ -279,4 +279,29 @@ final class VideoEncoderConfigurationTests: XCTestCase {
         XCTAssertTrue(CFEqual(value(kVTCompressionPropertyKey_YCbCrMatrix), kCVImageBufferYCbCrMatrix_ITU_R_709_2))
         XCTAssertNil(VideoEncoder.properties(for: hevc, bitrate: 1).first { $0.key == kVTCompressionPropertyKey_Quality })
     }
+
+    func testChroma422UsesTheMain42210Profile() {
+        var config = VideoStreamConfiguration(
+            codec: VideoStreamConfiguration.hevcCodec,
+            encodedSize: PixelSize(width: 2732, height: 2048),
+            bitrate: 50_000_000, framesPerSecond: 60, maxQuality: true)
+        func profile() -> CFTypeRef? {
+            VideoEncoder.properties(for: config, bitrate: config.bitrate)
+                .first { $0.key == kVTCompressionPropertyKey_ProfileLevel }?.value
+        }
+        XCTAssertTrue(CFEqual(profile(), kVTProfileLevel_HEVC_Main_AutoLevel))
+        config.chroma422 = true
+        XCTAssertTrue(CFEqual(profile(), kVTProfileLevel_HEVC_Main42210_AutoLevel))
+        XCTAssertTrue(MacSender.encoderReadyLine(config, bitrate: config.bitrate, quality: .max,
+                                                 rateControl: .standard).hasSuffix(" chroma=4:2:2/10-bit"))
+    }
+
+    /// The receiver detects a 4:2:2 stream from its parameter sets, and this
+    /// Mac's decoder takes the probe stream the iPad app uses.
+    func testHEVC422ProbeParameterSetsDescribeA422Stream() throws {
+        let description = try XCTUnwrap(HEVC422.formatDescription(HEVC422.probeParameterSets))
+        XCTAssertTrue(HEVC422.isChroma422(description))
+        XCTAssertEqual(CMVideoFormatDescriptionGetDimensions(description).width, 256)
+        XCTAssertTrue(HEVC422.hardwareDecodes422())
+    }
 }

@@ -542,6 +542,7 @@ private struct DeviceNameField: View {
 final class ReceiverModel: ObservableObject {
     let receiver: StreamReceiver
     private let decodesHEVC: Bool
+    private let decodesHEVC422: Bool
     private var started = false
     private var cancellables = Set<AnyCancellable>()
 
@@ -556,6 +557,11 @@ final class ReceiverModel: ObservableObject {
         if UserDefaults.standard.bool(forKey: "forceHEVCOffer") { decodesHEVC = true }
         #endif
         self.decodesHEVC = decodesHEVC
+        // Offer HEVC 4:2:2 10-bit (the Mac's Max preset) only where the
+        // hardware decoder takes it. -disable422 YES turns the offer off.
+        self.decodesHEVC422 = decodesHEVC
+            && !UserDefaults.standard.bool(forKey: "disable422")
+            && HEVC422.hardwareDecodes422()
         receiver = StreamReceiver(displayLayer: AVSampleBufferDisplayLayer(),
                                   deviceKind: deviceKind,
                                   fallbackServiceName: UIDevice.current.name)
@@ -615,7 +621,8 @@ final class ReceiverModel: ObservableObject {
             maxEncodeWide: nil, maxEncodeHigh: nil,
             hevc: decodesHEVC
                 ? VideoCapability(codec: "hevc", maxWidth: longSide, maxHeight: longSide,
-                                  maxFrameRate: 60)
+                                  maxFrameRate: 60,
+                                  chroma422: decodesHEVC422 ? true : nil)
                 : nil)
         receiver.setPanel(pixelsWide: w, pixelsHigh: h, scale: scale,
                           displayMaxFrameRate: displayMaxFrameRate,

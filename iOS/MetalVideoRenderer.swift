@@ -127,10 +127,18 @@ final class MetalVideoRenderer {
         guard let cache = textureCache else { return }
         var cvY: CVMetalTexture?
         var cvCbCr: CVMetalTexture?
+        // NV12 (4:2:0 8-bit) or, for the Max stream, 4:2:2 10-bit in 16-bit
+        // samples (CbCr half width, full height). Unorm sampling puts both on
+        // the same 0–1 video-range scale, so one shader converts either.
+        let tenBit = CVPixelBufferGetPixelFormatType(pixelBuffer) == HEVC422.pixelFormat
         CVMetalTextureCacheCreateTextureFromImage(
-            nil, cache, pixelBuffer, nil, .r8Unorm, w, h, 0, &cvY)
+            nil, cache, pixelBuffer, nil, tenBit ? .r16Unorm : .r8Unorm,
+            CVPixelBufferGetWidthOfPlane(pixelBuffer, 0),
+            CVPixelBufferGetHeightOfPlane(pixelBuffer, 0), 0, &cvY)
         CVMetalTextureCacheCreateTextureFromImage(
-            nil, cache, pixelBuffer, nil, .rg8Unorm, w / 2, h / 2, 1, &cvCbCr)
+            nil, cache, pixelBuffer, nil, tenBit ? .rg16Unorm : .rg8Unorm,
+            CVPixelBufferGetWidthOfPlane(pixelBuffer, 1),
+            CVPixelBufferGetHeightOfPlane(pixelBuffer, 1), 1, &cvCbCr)
         guard let cvY, let cvCbCr,
               let texY = CVMetalTextureGetTexture(cvY),
               let texCbCr = CVMetalTextureGetTexture(cvCbCr) else { return }

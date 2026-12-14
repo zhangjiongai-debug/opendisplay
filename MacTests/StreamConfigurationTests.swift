@@ -448,4 +448,42 @@ final class StreamConfigurationTests: XCTestCase {
             XCTAssertFalse(try VideoStreamConfiguration.make(source: panel, quality: quality).maxQuality, "\(quality)")
         }
     }
+
+    /// Max sends HEVC 4:2:2 10-bit only to a receiver that advertised it;
+    /// old receivers (no flag), H.264 and the other presets keep 4:2:0.
+    func testMaxUsesChroma422OnlyForAReceiverThatOffersIt() throws {
+        let panel = PixelSize(width: 2732, height: 2048)
+        func make(_ quality: StreamQuality, codec: String = VideoStreamConfiguration.hevcCodec,
+                  chroma422: Bool?, fps: Int = 60) throws -> VideoStreamConfiguration {
+            try VideoStreamConfiguration.make(
+                source: panel, quality: quality, codec: codec,
+                receiverCapabilities: [
+                    VideoCapability(codec: "h264", maxFrameRate: 60),
+                    VideoCapability(codec: "hevc", maxWidth: 2732, maxHeight: 2732,
+                                    maxFrameRate: fps, chroma422: chroma422),
+                ],
+                requestedFramesPerSecond: fps)
+        }
+        let max422 = try make(.max, chroma422: true)
+        XCTAssertTrue(max422.chroma422)
+        XCTAssertTrue(max422.maxQuality)
+        XCTAssertEqual(max422.encodedSize, PixelSize(width: 2732, height: 2048))
+        XCTAssertEqual(max422.framesPerSecond, 60)
+        XCTAssertLessThanOrEqual(try make(.max, chroma422: true, fps: 120).framesPerSecond, 60)
+        XCTAssertFalse(try make(.max, chroma422: nil).chroma422)
+        XCTAssertFalse(try make(.max, chroma422: false).chroma422)
+        XCTAssertFalse(try make(.max, codec: VideoStreamConfiguration.h264Codec, chroma422: true).chroma422)
+        for quality in [StreamQuality.ultra, .best, .balanced, .fast] {
+            XCTAssertFalse(try make(quality, chroma422: true).chroma422, "\(quality)")
+        }
+    }
+
+    func testChroma422IsAnAdditiveHelloField() throws {
+        let old = try JSONDecoder().decode(
+            VideoCapability.self, from: Data(#"{"codec":"hevc","maxWidth":2732}"#.utf8))
+        XCTAssertNil(old.chroma422)
+        let new = try JSONDecoder().decode(
+            VideoCapability.self, from: Data(#"{"codec":"hevc","chroma422":true}"#.utf8))
+        XCTAssertEqual(new.chroma422, true)
+    }
 }

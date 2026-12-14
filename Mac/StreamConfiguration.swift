@@ -73,6 +73,9 @@ struct VideoStreamConfiguration: Equatable {
     /// (low-latency rate control ignores Quality) plus explicit BT.709 tags.
     /// Same HEVC Main 8-bit 4:2:0 stream, so every receiver decodes it.
     var maxQuality: Bool = false
+    /// Max on a receiver that advertised `chroma422`: HEVC Main 4:2:2
+    /// 10-bit from a BGRA capture. Everyone else keeps 4:2:0 8-bit.
+    var chroma422: Bool = false
 
     enum SelectionError: LocalizedError, Equatable {
         case invalidSource
@@ -180,8 +183,14 @@ struct VideoStreamConfiguration: Equatable {
                 fps = safeH264FrameRate(width: size.width, height: size.height,
                                         requested: fps)
             }
+            let chroma422 = quality == .max && codec == hevcCodec
+                && capability?.chroma422 == true
+            // 4:2:2 10-bit measured ~16.6 ms/frame at 2732x2048 on M4:
+            // 60 fps fits, more would not.
+            if chroma422 { fps = min(fps, 60) }
             return Self(codec: codec, encodedSize: size, bitrate: quality.bitrate,
-                        framesPerSecond: fps, maxQuality: quality == .max)
+                        framesPerSecond: fps, maxQuality: quality == .max,
+                        chroma422: chroma422)
         }
 
         // Prefer the most detailed valid receiver constraint set, then the

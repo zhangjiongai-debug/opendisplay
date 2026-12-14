@@ -66,13 +66,18 @@ struct VideoCapability: Codable, Equatable {
     let maxHeight: Int?
     let maxFrameRate: Int?
     let maxPixelsPerSecond: Int?
+    /// HEVC only: the receiver decodes and shows Main 4:2:2 10-bit
+    /// (Main42210) in hardware. Absent (older apps) means 4:2:0 8-bit only.
+    let chroma422: Bool?
 
     init(codec: String, maxWidth: Int? = nil, maxHeight: Int? = nil,
-         maxFrameRate: Int? = nil, maxPixelsPerSecond: Int? = nil) {
+         maxFrameRate: Int? = nil, maxPixelsPerSecond: Int? = nil,
+         chroma422: Bool? = nil) {
         self.codec = codec
         self.maxWidth = maxWidth
         self.maxHeight = maxHeight
         self.maxFrameRate = maxFrameRate
         self.maxPixelsPerSecond = maxPixelsPerSecond
+        self.chroma422 = chroma422
     }
 }

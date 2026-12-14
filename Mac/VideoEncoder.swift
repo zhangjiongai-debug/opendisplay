@@ -535,9 +535,11 @@ final class VideoEncoder {
             (kVTCompressionPropertyKey_RealTime, kCFBooleanTrue),
             (kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse),
             (kVTCompressionPropertyKey_ProfileLevel,
-             configuration.codec == VideoStreamConfiguration.hevcCodec
-                 ? kVTProfileLevel_HEVC_Main_AutoLevel
-                 : kVTProfileLevel_H264_High_AutoLevel),
+             configuration.codec != VideoStreamConfiguration.hevcCodec
+                 ? kVTProfileLevel_H264_High_AutoLevel
+                 : configuration.chroma422
+                     ? kVTProfileLevel_HEVC_Main42210_AutoLevel
+                     : kVTProfileLevel_HEVC_Main_AutoLevel),
             // No periodic IDRs: each one is a bitrate spike → transmit-time hiccup.
             // TCP never loses data, and we force a keyframe on reconnect/drop.
             (kVTCompressionPropertyKey_MaxKeyFrameInterval, 3600 as CFNumber),
