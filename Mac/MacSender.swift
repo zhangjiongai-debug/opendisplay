@@ -1393,6 +1393,12 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         // the encoder for ~13ms — headroom prevents SCK starvation drops.
         config.queueDepth = 8
         config.showsCursor = !localCursor
+        if quality == .max {
+            // Explicit BT.709 conversion from an sRGB source; still video
+            // range 4:2:0, which is what every receiver's shader expects.
+            config.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
+            config.colorSpaceName = CGColorSpace.sRGB
+        }
 
         try Task.checkCancellation()
         guard !stopped else { throw CancellationError() }
@@ -2831,8 +2837,11 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         #endif
         // Low-latency rate control, with a fallback for Macs that have none:
         // see `VideoEncoder.specifications`. (`-lowlatency NO` for A/B.)
-        let lowLatency = UserDefaults.standard.object(forKey: "lowlatency") == nil
-            || UserDefaults.standard.bool(forKey: "lowlatency")
+        // Max needs the standard rate control: the low-latency one rejects
+        // kVTCompressionPropertyKey_Quality (measured -12900 on M4).
+        let lowLatency = !configuration.maxQuality
+            && (UserDefaults.standard.object(forKey: "lowlatency") == nil
+                || UserDefaults.standard.bool(forKey: "lowlatency"))
         #if DEBUG
         // -bitrate <Mbps>: dev override for the wired-bitrate A/B (#322 step 1).
         let bitrateOverride = UserDefaults.standard.integer(forKey: "bitrate")

@@ -421,7 +421,7 @@ final class StreamConfigurationTests: XCTestCase {
     }
 
     func testUltraIsBestResolutionAt50MbpsAndListedFirst() throws {
-        XCTAssertEqual(StreamQuality.allCases.first, .ultra)
+        XCTAssertEqual(StreamQuality.allCases.dropFirst().first, .ultra)
         XCTAssertEqual(StreamQuality.ultra.bitrate, 50_000_000)
         XCTAssertEqual(StreamQuality.best.bitrate, 18_000_000)
         XCTAssertEqual(StreamQuality(rawValue: "ultra"), .ultra)
@@ -432,5 +432,20 @@ final class StreamConfigurationTests: XCTestCase {
         XCTAssertEqual(ultra.framesPerSecond, best.framesPerSecond)
         XCTAssertEqual(ultra.bitrate, 50_000_000)
         XCTAssertEqual(best.bitrate, 18_000_000)
+    }
+
+    func testMaxIsListedFirstAndOnlyMaxAsksForMaxEncoderQuality() throws {
+        XCTAssertEqual(StreamQuality.allCases, [.max, .ultra, .best, .balanced, .fast])
+        XCTAssertEqual(StreamQuality(rawValue: "max"), .max)
+        let panel = PixelSize(width: 2732, height: 2048)
+        let max = try VideoStreamConfiguration.make(source: panel, quality: .max)
+        let ultra = try VideoStreamConfiguration.make(source: panel, quality: .ultra)
+        XCTAssertTrue(max.maxQuality)
+        XCTAssertEqual(max.encodedSize, ultra.encodedSize)
+        XCTAssertEqual(max.framesPerSecond, ultra.framesPerSecond)
+        XCTAssertEqual(max.bitrate, 50_000_000)
+        for quality in [StreamQuality.ultra, .best, .balanced, .fast] {
+            XCTAssertFalse(try VideoStreamConfiguration.make(source: panel, quality: quality).maxQuality, "\(quality)")
+        }
     }
 }

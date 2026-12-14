@@ -5,11 +5,11 @@ import Foundation
 /// scale the captured/encoded stream, so lower presets cut encode, transmit,
 /// and decode work at the cost of sharpness.
 enum StreamQuality: String, CaseIterable {
-    case ultra, best, balanced, fast
+    case max, ultra, best, balanced, fast
 
     var scale: Double {
         switch self {
-        case .ultra, .best: return 1.0
+        case .max, .ultra, .best: return 1.0
         case .balanced: return 0.75
         case .fast: return 0.5
         }
@@ -17,7 +17,7 @@ enum StreamQuality: String, CaseIterable {
 
     var bitrate: Int {
         switch self {
-        case .ultra: return 50_000_000
+        case .max, .ultra: return 50_000_000
         case .best: return 18_000_000
         case .balanced: return 10_000_000
         case .fast: return 6_000_000
@@ -26,6 +26,7 @@ enum StreamQuality: String, CaseIterable {
 
     var label: String {
         switch self {
+        case .max: return "Max"
         case .ultra: return "Ultra"
         case .best: return "Best"
         case .balanced: return "Balanced"
@@ -35,6 +36,7 @@ enum StreamQuality: String, CaseIterable {
 
     var explanation: String {
         switch self {
+        case .max: return "Near-lossless frames (encoder quality 1.0, BT.709 tags). Sharpest text; heavy motion needs a fast link."
         case .ultra: return "Same resolution as Best at a higher bitrate (50 Mbps). Needs a fast link."
         case .best: return "Highest safe detail for this sender and display."
         case .balanced: return "Lower capture resolution for less latency and bandwidth."
@@ -67,6 +69,10 @@ struct VideoStreamConfiguration: Equatable {
     let encodedSize: PixelSize
     let bitrate: Int
     let framesPerSecond: Int
+    /// Max preset: encoder quality 1.0 on the standard hardware rate control
+    /// (low-latency rate control ignores Quality) plus explicit BT.709 tags.
+    /// Same HEVC Main 8-bit 4:2:0 stream, so every receiver decodes it.
+    var maxQuality: Bool = false
 
     enum SelectionError: LocalizedError, Equatable {
         case invalidSource
@@ -175,7 +181,7 @@ struct VideoStreamConfiguration: Equatable {
                                         requested: fps)
             }
             return Self(codec: codec, encodedSize: size, bitrate: quality.bitrate,
-                        framesPerSecond: fps)
+                        framesPerSecond: fps, maxQuality: quality == .max)
         }
 
         // Prefer the most detailed valid receiver constraint set, then the

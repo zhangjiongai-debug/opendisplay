@@ -530,7 +530,7 @@ final class VideoEncoder {
     /// ignores the ones an encoder does not support.
     static func properties(for configuration: VideoStreamConfiguration,
                            bitrate: Int) -> [(key: CFString, value: CFTypeRef)] {
-        [
+        var list: [(key: CFString, value: CFTypeRef)] = [
             // Low-latency settings: real-time, no B-frames, periodic keyframes.
             (kVTCompressionPropertyKey_RealTime, kCFBooleanTrue),
             (kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse),
@@ -547,6 +547,19 @@ final class VideoEncoder {
             (kVTCompressionPropertyKey_ExpectedFrameRate, configuration.framesPerSecond as CFNumber),
             (kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue),
         ]
+        if configuration.maxQuality {
+            // Max: near-lossless frames. Quality 1.0 overrides the average
+            // bitrate on the standard hardware rate control; speed priority
+            // stays on (off measured 21.6 ms/frame at 2732x2048, over the
+            // 60 fps budget, for no visible gain). Explicit BT.709 tags.
+            list += [
+                (kVTCompressionPropertyKey_Quality, 1.0 as CFNumber),
+                (kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2),
+                (kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2),
+                (kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2),
+            ]
+        }
+        return list
     }
 
     // MARK: - Session creation

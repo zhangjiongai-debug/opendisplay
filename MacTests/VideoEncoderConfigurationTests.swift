@@ -257,4 +257,26 @@ final class VideoEncoderConfigurationTests: XCTestCase {
                           "\(property.key) is \(property.value), expected \(want.1)", line: line)
         }
     }
+
+    // MARK: - Max preset
+
+    /// Max adds encoder quality 1.0 and BT.709 tags after the usual table,
+    /// still HEVC Main (8-bit 4:2:0), so every receiver decodes it.
+    func testMaxPresetAddsQualityAndBT709TagsToTheUsualTable() {
+        let max = VideoStreamConfiguration(
+            codec: VideoStreamConfiguration.hevcCodec,
+            encodedSize: PixelSize(width: 2732, height: 2048),
+            bitrate: 50_000_000, framesPerSecond: 60, maxQuality: true)
+        let properties = VideoEncoder.properties(for: max, bitrate: max.bitrate)
+        let keys = properties.map { $0.key as String }
+        XCTAssertEqual(Array(keys.prefix(9)),
+                       VideoEncoder.properties(for: hevc, bitrate: 1).map { $0.key as String })
+        func value(_ key: CFString) -> CFTypeRef? { properties.first { $0.key == key }?.value }
+        XCTAssertTrue(CFEqual(value(kVTCompressionPropertyKey_ProfileLevel), kVTProfileLevel_HEVC_Main_AutoLevel))
+        XCTAssertTrue(CFEqual(value(kVTCompressionPropertyKey_Quality), 1.0 as CFNumber))
+        XCTAssertTrue(CFEqual(value(kVTCompressionPropertyKey_ColorPrimaries), kCVImageBufferColorPrimaries_ITU_R_709_2))
+        XCTAssertTrue(CFEqual(value(kVTCompressionPropertyKey_TransferFunction), kCVImageBufferTransferFunction_ITU_R_709_2))
+        XCTAssertTrue(CFEqual(value(kVTCompressionPropertyKey_YCbCrMatrix), kCVImageBufferYCbCrMatrix_ITU_R_709_2))
+        XCTAssertNil(VideoEncoder.properties(for: hevc, bitrate: 1).first { $0.key == kVTCompressionPropertyKey_Quality })
+    }
 }
