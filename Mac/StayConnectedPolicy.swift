@@ -85,6 +85,31 @@ enum StayConnectedPolicy {
         }
     }
 
+    /// What to do when the receiver announces it is going to sleep (device
+    /// lock). The replacement session normally redials the same target and
+    /// waits patiently for the device to wake. A USB target whose cable is
+    /// no longer attached (the session had failed over to WiFi) would wait
+    /// forever for a USB device that is not there while the iPad comes back
+    /// over WiFi, so then no wake-waiting session is created at all: the
+    /// device is armed for reconnect over whichever transport shows up first
+    /// and its WiFi service is remembered for the WiFi resume rule.
+    enum SleepPlan: Equatable {
+        case awaitWakeOnSameTarget
+        case waitForAnyTransport
+    }
+
+    static func sleepPlan(targetIsUSB: Bool, hasUDID: Bool, cableAttached: Bool) -> SleepPlan {
+        guard targetIsUSB, hasUDID, !cableAttached else { return .awaitWakeOnSameTarget }
+        return .waitForAnyTransport
+    }
+
+    /// The service id (as in ConnectionTarget.sessionID) a lock-ended
+    /// session should resume on when its WiFi service reappears.
+    static func wifiResumeID(serviceName: String?) -> String? {
+        guard let serviceName, !serviceName.isEmpty else { return nil }
+        return "wifi:" + serviceName
+    }
+
     static func shouldAbandonInFlight(connected: Bool, inFlightFor: TimeInterval,
                                       otherPathAvailable: Bool) -> Bool {
         !connected && otherPathAvailable && inFlightFor >= inFlightPatience

@@ -80,4 +80,52 @@ final class StayConnectedPolicyTests: XCTestCase {
         XCTAssertFalse(wake(asleep: false))
         XCTAssertFalse(wake(sinceWake: 3))
     }
+
+    /// iPad on WiFi after a USB->WiFi failover, cable unplugged, then it
+    /// locks: no USB wake-waiter; armed for WiFi/USB and WiFi-resumable, and
+    /// the next attempt goes to WiFi the moment the service reappears.
+    func testLockAfterUSBToWiFiMigrationWithCableGoneWaitsForAnyTransport() {
+        XCTAssertEqual(
+            StayConnectedPolicy.sleepPlan(targetIsUSB: true, hasUDID: true, cableAttached: false),
+            .waitForAnyTransport)
+        XCTAssertTrue(StayConnectedPolicy.shouldArm(
+            reason: .linkGone, onAC: true, autoConnectEnabled: true,
+            accessoryDevice: false, wiredMacReceiver: false))
+        XCTAssertEqual(StayConnectedPolicy.wifiResumeID(serviceName: "iPad"), "wifi:iPad")
+        // Locked iPad: nothing visible yet; then its WiFi service reappears.
+        XCTAssertNil(StayConnectedPolicy.pathToTry(usbAvailable: false, usbHeld: false,
+                                                   wifiAvailable: false, lastTried: nil))
+        XCTAssertEqual(StayConnectedPolicy.pathToTry(usbAvailable: false, usbHeld: false,
+                                                     wifiAvailable: true, lastTried: nil), .wifi)
+        // ...or the cable gets plugged in first.
+        XCTAssertEqual(StayConnectedPolicy.pathToTry(usbAvailable: true, usbHeld: false,
+                                                     wifiAvailable: false, lastTried: nil), .usb)
+    }
+
+    func testLockKeepsTheWakeWaitingSessionWhenTheCableIsAttachedOrTheTargetIsWiFi() {
+        XCTAssertEqual(
+            StayConnectedPolicy.sleepPlan(targetIsUSB: true, hasUDID: true, cableAttached: true),
+            .awaitWakeOnSameTarget)
+        XCTAssertEqual(
+            StayConnectedPolicy.sleepPlan(targetIsUSB: false, hasUDID: false, cableAttached: false),
+            .awaitWakeOnSameTarget)
+        // Manual -host tunnel (no udid): unchanged.
+        XCTAssertEqual(
+            StayConnectedPolicy.sleepPlan(targetIsUSB: true, hasUDID: false, cableAttached: false),
+            .awaitWakeOnSameTarget)
+        XCTAssertNil(StayConnectedPolicy.wifiResumeID(serviceName: nil))
+        XCTAssertNil(StayConnectedPolicy.wifiResumeID(serviceName: ""))
+    }
+
+    /// A manual disconnect / capture stop never arms the reconnect, on AC or not.
+    func testManualDisconnectStillStopsReconnecting() {
+        for onAC in [true, false] {
+            XCTAssertFalse(StayConnectedPolicy.shouldArm(
+                reason: .userDisconnect, onAC: onAC, autoConnectEnabled: true,
+                accessoryDevice: false, wiredMacReceiver: false))
+            XCTAssertFalse(StayConnectedPolicy.shouldArm(
+                reason: .captureStoppedByUser, onAC: onAC, autoConnectEnabled: true,
+                accessoryDevice: false, wiredMacReceiver: false))
+        }
+    }
 }

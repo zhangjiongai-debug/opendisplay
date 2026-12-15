@@ -852,9 +852,30 @@ final class SenderController: ObservableObject {
             // patiently until the device wakes and accepts again.
             guard let self, let session else { return }
             let target = session.target
-            Log.info("session \(session.id) asleep — display down, waiting for wake")
-            self.end(session)
-            self.connect(to: target, awaitingWake: true)
+            var targetIsUSB = false
+            var udid: String?
+            if case .usb(let u) = target { targetIsUSB = true; udid = u }
+            let cableAttached = udid.map { id in self.usbDevices.contains { $0.udid == id } } ?? false
+            switch StayConnectedPolicy.sleepPlan(targetIsUSB: targetIsUSB, hasUDID: udid != nil,
+                                                 cableAttached: cableAttached) {
+            case .awaitWakeOnSameTarget:
+                Log.info("session \(session.id) asleep — display down, waiting for wake")
+                self.end(session)
+                self.connect(to: target, awaitingWake: true)
+            case .waitForAnyTransport:
+                // The cable is gone (the session had failed over to WiFi):
+                // a USB wake-waiter would never see the iPad come back over
+                // WiFi. Wait for whichever transport shows up first.
+                Log.info("session \(session.id) asleep — display down, cable not attached: waiting for WiFi or USB")
+                if let id = StayConnectedPolicy.wifiResumeID(
+                    serviceName: session.wifiServiceName ?? session.name) {
+                    self.wifiRemembered.insert(id)
+                    self.wifiResume.insert(id)
+                    Log.info("wifi-resume: \(id) will reconnect when its service reappears")
+                }
+                self.armStayConnected(session, reason: .linkGone)
+                self.end(session)
+            }
         }
         sender.onCaptureStoppedByUser = { [weak self, weak session] in
             // The user stopped the capture in the system UI — same intent as
