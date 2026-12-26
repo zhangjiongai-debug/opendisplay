@@ -61,6 +61,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if #available(macOS 14.2, *) {
+            SystemAudioTap.shared.stopForQuit()
+        }
+        AudioMuteController.shared.restoreForQuit()
         ClamshellKeepAwake.shared.stopForQuit()
     }
 
@@ -233,6 +237,16 @@ final class SenderController: ObservableObject {
     @Published var mode = CaptureMode(rawValue: UserDefaults.standard.string(forKey: "mode") ?? "") ?? .extend
     @Published var quality = StreamQuality(rawValue: UserDefaults.standard.string(forKey: "quality") ?? "") ?? .best {
         didSet { UserDefaults.standard.set(quality.rawValue, forKey: "quality") }
+    }
+    @Published var forwardAudio: Bool = UserDefaults.standard.object(forKey: "forwardAudio") == nil
+        ? true
+        : UserDefaults.standard.bool(forKey: "forwardAudio") {
+        didSet {
+            UserDefaults.standard.set(forwardAudio, forKey: "forwardAudio")
+            for session in sessions {
+                session.sender.setAudioForwardingEnabled(forwardAudio)
+            }
+        }
     }
 
     var running: Bool { !sessions.isEmpty }
@@ -791,7 +805,8 @@ final class SenderController: ObservableObject {
         let sender = MacSender(transport: transport, name: name, mode: mode,
                                quality: quality, displaySerial: Self.displaySerial(for: id),
                                identityOffset: identityOffset(for: id),
-                               awaitingWake: awaitingWake)
+                               awaitingWake: awaitingWake,
+                               audioForwardingEnabled: forwardAudio)
         let session = DeviceSession(id: id, target: target, name: name, sender: sender)
         if case .wifi(let result) = target {
             session.wifiServiceName = serviceName(of: result)
@@ -1232,6 +1247,11 @@ struct ContentView: View {
                 .help("Opens System Settings → Displays, where you can position the extended displays relative to your Mac screen (Arrange…). Each device shows up as its own display, named after the device.")
 
                 Section("合盖保持唤醒") {
+                    Toggle("转发音频到 iPad（自动静音本机）", isOn: $controller.forwardAudio)
+                    Text("将 Mac 系统声音转发到支持音频的 iPad，串流期间自动静音 Mac 扬声器，关闭或断开时自动恢复。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
                     Toggle("接电源时合盖不睡眠", isOn: Binding(
                         get: { keepAwake.isDesired },
                         set: { keepAwake.setDesired($0) }))

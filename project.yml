@@ -58,6 +58,7 @@ targets:
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         LSUIElement: true
         NSLocalNetworkUsageDescription: OpenDisplay connects to your iPad or iPhone over the local network in WiFi mode.
+        NSAudioCaptureUsageDescription: OpenDisplay captures Mac system audio (including system sound effects) to forward it to your connected iPad.
         NSBonjourServices: ["_opensidecar._tcp"]
         LSApplicationCategoryType: public.app-category.utilities
         # --- Sparkle auto-update (issue #52) ---
@@ -166,6 +167,8 @@ targets:
       - Mac/LogPolicies.swift
       - Mac/VideoEncoder.swift
       - Mac/MacSender.swift
+      - Mac/AudioMuteController.swift
+      - Mac/SystemAudioTap.swift
       - Mac/StayConnectedPolicy.swift
       - Mac/VirtualDisplay.swift
       - Mac/InputInjector.swift
@@ -181,6 +184,7 @@ targets:
       - Shared/Protocol.swift
       - Shared/HEVC422.swift
       - Shared/LosslessTiles.swift
+      - Shared/AudioFrame.swift
       - Shared/DirectCable.swift
       - Shared/LogSnapshot.swift
       - MacReceiver/FullscreenPreference.swift

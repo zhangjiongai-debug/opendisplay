@@ -541,6 +541,7 @@ private struct DeviceNameField: View {
 @MainActor
 final class ReceiverModel: ObservableObject {
     let receiver: StreamReceiver
+    private let audioPlayer = AudioPlayer()
     private let decodesHEVC: Bool
     private let decodesHEVC422: Bool
     private var started = false
@@ -574,6 +575,13 @@ final class ReceiverModel: ObservableObject {
                    displayMaxFrameRate: UIScreen.main.maximumFramesPerSecond)
         if let budget = DecodeBudget.maxPixelsPerSecond(model: DecodeBudget.currentModel) {
             receiver.setDecodeBudget(maxPixelsPerSecond: budget)
+        }
+        receiver.supportsAudio = true
+        receiver.onAudioFrame = { [audioPlayer] frame in
+            audioPlayer.enqueue(frame)
+        }
+        receiver.onAudioReset = { [audioPlayer] in
+            audioPlayer.reset()
         }
         let savedName = UserDefaults.standard.string(forKey: "deviceName")
         receiver.serviceName = (savedName?.isEmpty == false) ? savedName! : UIDevice.current.name

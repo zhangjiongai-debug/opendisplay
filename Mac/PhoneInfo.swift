@@ -23,8 +23,10 @@ struct PhoneInfo: Decodable {
                           // (PROTOCOL.md 6.6); absent = none offered
     let panel: PanelInfo? // the receiver's panel facts (PROTOCOL.md 6.7);
                           // absent on older receivers → legacy facts
+    let audio: Bool?      // receiver accepts ODAU PCM audio frames (fork)
 
     var kind: String { device ?? "device" }
+    var supportsAudio: Bool { audio == true }
     var protocolVersion: Int { pv ?? WireProtocol.assumedWhenAbsent }
 
     /// What the sender knows about the receiver's panel, in its current

@@ -168,6 +168,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                 refineAfterKeyframe = false
                 cancelSettleRefinement()
             }
+            updateAudioMuteState()
         }
     }
     // Queue-confined. A reconnect can land on a different receiver app at the
@@ -211,7 +212,22 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     // so "connection ready" alone does not mean anyone reads the video: until
     // the peer speaks, no frame (and no keyframe + refinement burst) is
     // encoded for it.
-    private var peerLive = false
+    private var peerLive = false {
+        didSet {
+            if peerLive != oldValue {
+                updateAudioMuteState()
+            }
+        }
+    }
+
+    // ── Audio forwarding to iPad + Mac local speaker auto-mute ────────────
+    private let audioQueue = DispatchQueue(label: "com.opensidecar.audio", qos: .userInteractive)
+    private let audioSessionID = UUID().uuidString
+    private var audioForwardingEnabled = true
+    private var audioCaptureActive = false
+    private var pendingAudioSends = 0
+    private let maxPendingAudioSends = 4
+    private var audioDropsNet = 0
     // Watchdog redials in a row that the receiver never answered. Spaces the
     // next one out (see silentRedialDelay) so a backgrounded receiver is not
     // redialled every 8 s. Reset when the peer speaks.
@@ -453,7 +469,8 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
 
     init(transport: SenderTransport, name: String, mode: CaptureMode,
          quality: StreamQuality = .best, displaySerial: UInt32 = 0x0001,
-         identityOffset: UInt32 = 0, awaitingWake: Bool = false) {
+         identityOffset: UInt32 = 0, awaitingWake: Bool = false,
+         audioForwardingEnabled: Bool = true) {
         self.transport = transport
         self.endpointName = name
         self.mode = mode
@@ -461,7 +478,56 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         self.displaySerial = displaySerial
         self.baseIdentityOffset = identityOffset
         self.awaitingWake = awaitingWake
+        self.audioForwardingEnabled = audioForwardingEnabled
         super.init()
+    }
+
+    deinit {
+        if #available(macOS 14.2, *) {
+            SystemAudioTap.shared.setSession(audioSessionID, active: false, onPayload: nil)
+        } else {
+            if #available(macOS 14.2, *) {
+            SystemAudioTap.shared.setSession(audioSessionID, active: false, onPayload: nil)
+        } else {
+            AudioMuteController.shared.setActive(false, for: audioSessionID)
+        }
+        }
+    }
+
+    func setAudioForwardingEnabled(_ enabled: Bool) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.audioForwardingEnabled = enabled
+            self.updateAudioMuteState()
+        }
+    }
+
+    private var isAudioCaptureActive: Bool {
+        pipelineLock.lock()
+        defer { pipelineLock.unlock() }
+        return audioCaptureActive
+    }
+
+    private func updateAudioMuteState() {
+        let active = !stopped && connectionReady && peerLive
+            && audioForwardingEnabled && (lastHello?.supportsAudio == true)
+        pipelineLock.lock()
+        audioCaptureActive = active
+        pipelineLock.unlock()
+        if #available(macOS 14.2, *) {
+            if active {
+                SystemAudioTap.shared.setSession(audioSessionID, active: true) { [weak self] payload in
+                    guard let self else { return }
+                    self.queue.async { [weak self] in
+                        self?.sendAudioPayloadOnQueue(payload)
+                    }
+                }
+            } else {
+                SystemAudioTap.shared.setSession(audioSessionID, active: false, onPayload: nil)
+            }
+        } else {
+            AudioMuteController.shared.setActive(active, for: audioSessionID)
+        }
     }
 
     // MARK: - Lifecycle
@@ -1418,6 +1484,12 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         // the encoder for ~13ms — headroom prevents SCK starvation drops.
         config.queueDepth = 8
         config.showsCursor = !localCursor
+        if #unavailable(macOS 14.2) {
+            config.capturesAudio = true
+            config.sampleRate = Int(AudioFrame.defaultSampleRate)
+            config.channelCount = Int(AudioFrame.defaultChannels)
+            config.excludesCurrentProcessAudio = true
+        }
         if quality.isMaxFamily {
             // Explicit BT.709 conversion from an sRGB source; still video
             // range 4:2:0, which is what every receiver's shader expects.
@@ -1458,6 +1530,9 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         let stream = SCStream(filter: filter, configuration: config, delegate: self)
         do {
             try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+            if #unavailable(macOS 14.2) {
+                try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
+            }
             self.stream = stream
             try await stream.startCapture()
         } catch {
@@ -1505,6 +1580,10 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
 
     func stop() {
         stopped = true
+        pipelineLock.lock()
+        audioCaptureActive = false
+        pipelineLock.unlock()
+        AudioMuteController.shared.setActive(false, for: audioSessionID)
         queue.async { [weak self] in
             self?.tileTimer?.cancel()
             self?.tileTimer = nil
@@ -1567,6 +1646,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             self.closeCursorChannel()
             self.stopUpgradeProbing()
             self.pendingSends = 0
+            self.pendingAudioSends = 0
             self.encoder?.forgetInFlight()
             self.connect()
         }
@@ -2714,6 +2794,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                 lastHello = info
                 lastHelloAt = Date()
                 helloSeenOnConnection = true
+                updateAudioMuteState()
                 // A fresh dial classifies before the hello names the device —
                 // now that it has, decide again (see the comment on the func).
                 if let conn = connection { refreshDirectLinkClassification(for: conn) }
@@ -2925,6 +3006,14 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     func stream(_ stream: SCStream,
                 didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
                 of type: SCStreamOutputType) {
+        if type == .audio {
+            guard stream === self.stream,
+                  CMSampleBufferIsValid(sampleBuffer),
+                  isAudioCaptureActive
+            else { return }
+            handleAudioSampleBuffer(sampleBuffer)
+            return
+        }
         guard stream === self.stream,
               type == .screen,
               CMSampleBufferIsValid(sampleBuffer),
@@ -3480,6 +3569,170 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         var frame = Data(bytes: &header, count: 4)
         frame.append(payload)
         connection.send(content: frame, completion: .contentProcessed { _ in })
+    }
+
+    private func handleAudioSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
+        guard let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
+              let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(formatDesc)
+        else { return }
+        let asbd = asbdPtr.pointee
+        guard asbd.mFormatID == kAudioFormatLinearPCM else { return }
+
+        let numFrames = CMSampleBufferGetNumSamples(sampleBuffer)
+        guard numFrames > 0 else { return }
+
+        var neededSize = 0
+        CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer,
+            bufferListSizeNeededOut: &neededSize,
+            bufferListOut: nil,
+            bufferListSize: 0,
+            blockBufferAllocator: nil,
+            blockBufferMemoryAllocator: nil,
+            flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+            blockBufferOut: nil
+        )
+        guard neededSize > 0 else { return }
+
+        let rawABL = UnsafeMutableRawPointer.allocate(
+            byteCount: neededSize,
+            alignment: MemoryLayout<AudioBufferList>.alignment
+        )
+        defer { rawABL.deallocate() }
+        let ablPtr = rawABL.bindMemory(to: AudioBufferList.self, capacity: 1)
+        var blockBuffer: CMBlockBuffer?
+        let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer,
+            bufferListSizeNeededOut: nil,
+            bufferListOut: ablPtr,
+            bufferListSize: neededSize,
+            blockBufferAllocator: nil,
+            blockBufferMemoryAllocator: nil,
+            flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+            blockBufferOut: &blockBuffer
+        )
+        guard status == noErr else { return }
+
+        let buffers = UnsafeMutableAudioBufferListPointer(ablPtr)
+        guard !buffers.isEmpty else { return }
+
+        let isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+        let isNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+        let srcChannels = max(1, Int(asbd.mChannelsPerFrame))
+        let outChannels = 2
+        let sampleRate = UInt32(asbd.mSampleRate.rounded())
+
+        var interleaved = [Int16](repeating: 0, count: numFrames * outChannels)
+
+        @inline(__always)
+        func floatToInt16(_ v: Float) -> Int16 {
+            let clamped = max(-1.0, min(1.0, v))
+            return Int16(clamping: Int32((clamped * 32767.0).rounded())).littleEndian
+        }
+
+        if isFloat && asbd.mBitsPerChannel == 32 {
+            if isNonInterleaved {
+                guard let leftRaw = buffers[0].mData else { return }
+                let leftCount = Int(buffers[0].mDataByteSize) / MemoryLayout<Float>.size
+                let rightBuf = buffers.count > 1 ? buffers[1] : buffers[0]
+                guard let rightRaw = rightBuf.mData else { return }
+                let rightCount = Int(rightBuf.mDataByteSize) / MemoryLayout<Float>.size
+                let count = min(numFrames, min(leftCount, rightCount))
+                let left = leftRaw.assumingMemoryBound(to: Float.self)
+                let right = rightRaw.assumingMemoryBound(to: Float.self)
+                for i in 0..<count {
+                    interleaved[i * 2] = floatToInt16(left[i])
+                    interleaved[i * 2 + 1] = floatToInt16(right[i])
+                }
+            } else {
+                guard let dataRaw = buffers[0].mData else { return }
+                let totalFloats = Int(buffers[0].mDataByteSize) / MemoryLayout<Float>.size
+                let count = min(numFrames, totalFloats / srcChannels)
+                let src = dataRaw.assumingMemoryBound(to: Float.self)
+                let rightIdx = srcChannels > 1 ? 1 : 0
+                for i in 0..<count {
+                    let base = i * srcChannels
+                    interleaved[i * 2] = floatToInt16(src[base])
+                    interleaved[i * 2 + 1] = floatToInt16(src[base + rightIdx])
+                }
+            }
+        } else if !isFloat && asbd.mBitsPerChannel == 16 {
+            if isNonInterleaved {
+                guard let leftRaw = buffers[0].mData else { return }
+                let leftCount = Int(buffers[0].mDataByteSize) / MemoryLayout<Int16>.size
+                let rightBuf = buffers.count > 1 ? buffers[1] : buffers[0]
+                guard let rightRaw = rightBuf.mData else { return }
+                let rightCount = Int(rightBuf.mDataByteSize) / MemoryLayout<Int16>.size
+                let count = min(numFrames, min(leftCount, rightCount))
+                let left = leftRaw.assumingMemoryBound(to: Int16.self)
+                let right = rightRaw.assumingMemoryBound(to: Int16.self)
+                for i in 0..<count {
+                    interleaved[i * 2] = left[i].littleEndian
+                    interleaved[i * 2 + 1] = right[i].littleEndian
+                }
+            } else {
+                guard let dataRaw = buffers[0].mData else { return }
+                let totalSamples = Int(buffers[0].mDataByteSize) / MemoryLayout<Int16>.size
+                let count = min(numFrames, totalSamples / srcChannels)
+                let src = dataRaw.assumingMemoryBound(to: Int16.self)
+                let rightIdx = srcChannels > 1 ? 1 : 0
+                for i in 0..<count {
+                    let base = i * srcChannels
+                    interleaved[i * 2] = src[base].littleEndian
+                    interleaved[i * 2 + 1] = src[base + rightIdx].littleEndian
+                }
+            }
+        } else {
+            return
+        }
+
+        // Chunk into <= 960 frames (~20 ms at 48 kHz) per packet for low latency.
+        let maxChunkFrames = 960
+        var offset = 0
+        while offset < numFrames {
+            let chunkFrames = min(maxChunkFrames, numFrames - offset)
+            let startSample = offset * outChannels
+            let sampleCount = chunkFrames * outChannels
+            let pcmData = interleaved.withUnsafeBufferPointer { buf -> Data in
+                let ptr = UnsafeRawBufferPointer(start: buf.baseAddress! + startSample,
+                                                 count: sampleCount * MemoryLayout<Int16>.size)
+                return Data(ptr)
+            }
+            let payload = AudioFrame(
+                sampleRate: sampleRate,
+                channels: UInt8(outChannels),
+                pcm16Data: pcmData
+            ).encode()
+            queue.async { [weak self] in
+                self?.sendAudioPayloadOnQueue(payload)
+            }
+            offset += chunkFrames
+        }
+    }
+
+    private func sendAudioPayloadOnQueue(_ payload: Data) {
+        guard !stopped,
+              let connection,
+              connectionReady,
+              peerLive,
+              audioForwardingEnabled,
+              lastHello?.supportsAudio == true
+        else { return }
+        if pendingAudioSends >= maxPendingAudioSends || pendingSends >= maxPendingSends {
+            audioDropsNet += 1
+            return
+        }
+        var header = UInt32(payload.count).bigEndian
+        var frame = Data(bytes: &header, count: 4)
+        frame.append(payload)
+        pendingAudioSends += 1
+        connection.send(content: frame, completion: .contentProcessed { [weak self] error in
+            guard let self else { return }
+            self.pendingAudioSends = max(0, self.pendingAudioSends - 1)
+            if let error {
+                Log.info("audio send error: \(error)")
+            }
+        })
     }
 
     private func sendFramedOnQueue(_ payload: Data) {

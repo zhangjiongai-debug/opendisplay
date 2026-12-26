@@ -289,6 +289,12 @@ final class StreamReceiver: ObservableObject {
     var onTilesClear: ((_ keys: [Int]) -> Void)?
     /// Main thread. Drop every tile.
     var onTilesReset: (() -> Void)?
+    /// Receiver advertises "audio": true in hello when enabled (iOS fork).
+    var supportsAudio = false
+    /// Network queue. Called for each decoded ODAU audio packet.
+    var onAudioFrame: ((AudioFrame) -> Void)?
+    /// Network queue. Called when the stream resets/disconnects so audio flushes.
+    var onAudioReset: (() -> Void)?
     private var maxEncodeWide: Int?
     private var maxEncodeHigh: Int?
     /// Decoder throughput ceiling advertised in `hello.videoCaps`
@@ -1007,6 +1013,7 @@ final class StreamReceiver: ObservableObject {
 
     private func resetStreamState() {
         DispatchQueue.main.async { self.onTilesReset?() }
+        onAudioReset?()
         buffer.removeAll(keepingCapacity: true)
         formatDesc = nil
         streamCodec = "h264"
@@ -1087,6 +1094,7 @@ final class StreamReceiver: ObservableObject {
         // phone's radio — and then have the session classified as a cable
         // whose loss must end it instead of reconnecting.
         if acceptsPowerActions(on: conn) { hello["power"] = powerActions.map(\.rawValue) }
+        if supportsAudio { hello["audio"] = true }
         let addrs = advertisesAddresses ? Self.reachableAddresses() : []
         if !addrs.isEmpty { hello["addrs"] = addrs }
         lastAdvertisedAddrs = addrs
@@ -1287,6 +1295,12 @@ final class StreamReceiver: ObservableObject {
         }
         if LosslessTiles.isTilePayload(data) {
             handleLosslessTile(data)
+            return
+        }
+        if AudioFrame.isAudioPayload(data) {
+            if let frame = AudioFrame.decode(data) {
+                onAudioFrame?(frame)
+            }
             return
         }
 
